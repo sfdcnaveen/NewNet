@@ -34,6 +34,15 @@ enum DesignTokens {
         /// Used for progress bar movement
         static let progress = SwiftUI.Animation.interactiveSpring(response: 0.28, dampingFraction: 0.82)
     }
+
+    enum Colors {
+        /// High-legibility accent blue for icons, glyphs, and text over translucent Liquid Glass.
+        static func adaptiveAccent(for colorScheme: ColorScheme) -> Color {
+            colorScheme == .dark
+                ? Color(red: 0.44, green: 0.76, blue: 1.0)
+                : Color.accentColor
+        }
+    }
 }
 
 // MARK: - Liquid Glass Panel Modifier
@@ -274,11 +283,15 @@ struct LiquidGlassButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let resolvedForeground = isProminent
+            ? Color.white
+            : (tint == .accentColor ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : (tint ?? Color.primary))
+
         Group {
             if isCircular {
                 let shape = Circle()
                 configuration.label
-                    .foregroundStyle(isProminent ? Color.white : (tint ?? Color.primary))
+                    .foregroundStyle(resolvedForeground)
                     .glassEffect(
                         isProminent
                             ? .regular.interactive().tint(tint ?? Color.accentColor)
@@ -291,7 +304,7 @@ struct LiquidGlassButtonStyle: ButtonStyle {
             } else {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 configuration.label
-                    .foregroundStyle(isProminent ? Color.white : (tint ?? Color.primary))
+                    .foregroundStyle(resolvedForeground)
                     .padding(.horizontal, horizontalPadding)
                     .padding(.vertical, verticalPadding)
                     .glassEffect(

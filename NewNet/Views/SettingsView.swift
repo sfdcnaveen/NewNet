@@ -31,6 +31,8 @@ struct SettingsView: View {
     @State private var listenBrainzError: String?
     @State private var draggedTab: NewNetTab?
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         Form {
             // MARK: - 1. General
@@ -65,7 +67,17 @@ struct SettingsView: View {
                 Toggle("Resume downloads after app restart", isOn: autoResumeBinding)
             }
 
-            // MARK: - 2. Navigation & Tabs
+            // MARK: - 2. Speech-to-Text
+            if let utilitiesCoordinator {
+                Section("Speech-to-Text") {
+                    SpeechTranscriptionSettingsSection(
+                        settings: settings,
+                        speechService: utilitiesCoordinator.speechTranscription
+                    )
+                }
+            }
+
+            // MARK: - 3. Navigation & Tabs
             Section("Navigation & Tab Ordering") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Drag or use arrows to customize tab order. Toggle the eye to show or hide tabs in the menu bar:")
@@ -83,7 +95,7 @@ struct SettingsView: View {
                             Image(systemName: tab.systemImage)
                                 .font(.system(size: 13, weight: .semibold))
                                 .frame(width: 20)
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
 
                             Text(tab.title)
                                 .font(.system(size: 12, weight: .medium))
@@ -156,7 +168,7 @@ struct SettingsView: View {
                     HStack {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
 
                         Text("yt-dlp Engine")
                             .font(.system(size: 12, weight: .semibold))
@@ -238,7 +250,7 @@ struct SettingsView: View {
                     HStack {
                         Image(systemName: settings.browserCookieSource.iconName)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
 
                         Text("Browser Cookies")
                             .font(.system(size: 12, weight: .semibold))

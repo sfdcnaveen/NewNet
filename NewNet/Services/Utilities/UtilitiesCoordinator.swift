@@ -9,6 +9,7 @@ final class UtilitiesCoordinator: ObservableObject {
     let quitOnClose: QuitOnCloseService
     let scrollInverter: ScrollInverterService
     let finderCutPaste: FinderCutPasteService
+    let speechTranscription: SpeechTranscriptionService
     let settings: AppSettings
 
     private var cancellables: Set<AnyCancellable> = []
@@ -20,6 +21,7 @@ final class UtilitiesCoordinator: ObservableObject {
         self.quitOnClose = QuitOnCloseService()
         self.scrollInverter = ScrollInverterService()
         self.finderCutPaste = FinderCutPasteService()
+        self.speechTranscription = SpeechTranscriptionService(settings: settings)
 
         bindSettings()
     }
@@ -50,5 +52,6 @@ final class UtilitiesCoordinator: ObservableObject {
         quitOnClose.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         scrollInverter.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
         finderCutPaste.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        speechTranscription.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
     }
 }

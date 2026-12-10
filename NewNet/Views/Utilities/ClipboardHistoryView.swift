@@ -94,7 +94,7 @@ struct ClipboardHistoryView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .liquidGlassPill(
-                            tint: isSelected ? Color.blue : nil,
+                            tint: isSelected ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : nil,
                             isActive: isSelected
                         )
                     }
@@ -254,7 +254,7 @@ struct ClipboardHistoryView: View {
     private func itemKindColor(_ kind: ClipboardItemKind) -> Color {
         switch kind {
         case .all: return .primary
-        case .text: return .blue
+        case .text: return DesignTokens.Colors.adaptiveAccent(for: colorScheme)
         case .link: return .purple
         case .image: return .green
         case .files: return .orange

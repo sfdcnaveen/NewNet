@@ -103,11 +103,11 @@ struct MusicDashboardView: View {
             case .detected:
                 Image(systemName: "eye.fill")
                     .font(.system(size: 12))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
             case .playing:
                 Image(systemName: "music.note")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
             case .waitingForEligibility:
                 ProgressView()
                     .controlSize(.mini)
@@ -249,7 +249,7 @@ struct MusicDashboardView: View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(enabled && status.isConnected ? Color.accentColor : Color.secondary)
+                .foregroundStyle(enabled && status.isConnected ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : Color.secondary)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(name)

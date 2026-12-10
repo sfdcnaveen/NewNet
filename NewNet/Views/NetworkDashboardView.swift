@@ -6,6 +6,8 @@ struct NetworkDashboardView: View {
     @ObservedObject var networkMonitor: NetworkSpeedMonitor
     @ObservedObject var speedTestService: SpeedTestService
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
@@ -21,7 +23,7 @@ struct NetworkDashboardView: View {
 
             // Download & Upload metric cards with liquid glass specular highlights
             HStack(spacing: 10) {
-                metric(title: "Download", value: ByteCountFormatter.compactSpeedString(for: networkMonitor.snapshot.downloadBytesPerSecond), icon: "arrow.down", tint: .accentColor)
+                metric(title: "Download", value: ByteCountFormatter.compactSpeedString(for: networkMonitor.snapshot.downloadBytesPerSecond), icon: "arrow.down", tint: DesignTokens.Colors.adaptiveAccent(for: colorScheme))
                 metric(title: "Upload", value: ByteCountFormatter.compactSpeedString(for: networkMonitor.snapshot.uploadBytesPerSecond), icon: "arrow.up", tint: .green)
             }
 
@@ -30,7 +32,7 @@ struct NetworkDashboardView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform.path.ecg")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
                     Text(networkMonitor.activeInterfaceName ?? "Active Interface")
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
@@ -247,12 +249,13 @@ private struct ProcessIconView: View {
 
 private struct NetworkHistoryGraph: View {
     let samples: [NetworkHistorySample]
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         GeometryReader { proxy in
             let maximum = max(samples.flatMap { [$0.downloadBytesPerSecond, $0.uploadBytesPerSecond] }.max() ?? 1, 1)
             Canvas { context, size in
-                drawLine(context: &context, size: size, values: samples.map(\.downloadBytesPerSecond), maximum: maximum, color: .accentColor)
+                drawLine(context: &context, size: size, values: samples.map(\.downloadBytesPerSecond), maximum: maximum, color: DesignTokens.Colors.adaptiveAccent(for: colorScheme))
                 drawLine(context: &context, size: size, values: samples.map(\.uploadBytesPerSecond), maximum: maximum, color: .green)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
