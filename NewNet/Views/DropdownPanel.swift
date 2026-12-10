@@ -219,7 +219,8 @@ struct DropdownPanel: View {
     }
 
     private func tabButton(tab: NewNetTab) -> some View {
-        Button {
+        let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
+        return Button {
             withAnimation(DesignTokens.Animation.tabMorph) {
                 selectedTab = tab
             }
@@ -227,17 +228,17 @@ struct DropdownPanel: View {
             ZStack {
                 if selectedTab == tab {
                     Circle()
-                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.16))
+                        .fill(accent.opacity(colorScheme == .dark ? 0.24 : 0.16))
                         .overlay {
                             Circle()
-                                .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.75)
+                                .strokeBorder(accent.opacity(colorScheme == .dark ? 0.65 : 0.45), lineWidth: 0.75)
                         }
                         .matchedGeometryEffect(id: "activeTabIndicator", in: tabNamespace)
                 }
 
                 Image(systemName: tab.systemImage)
                     .font(.system(size: 12, weight: selectedTab == tab ? .bold : .medium))
-                    .foregroundStyle(selectedTab == tab ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(selectedTab == tab ? accent : Color.secondary)
             }
             .frame(width: 26, height: 26)
             .contentShape(Circle())
@@ -290,6 +291,7 @@ struct DropdownPanel: View {
             sectionTitle("Add Download")
 
             if let clipboardURL = menuBarViewModel.clipboardURL, settings.clipboardMonitoringEnabled {
+                let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
                 Button {
                     downloadManagerViewModel.fillURLField(with: clipboardURL)
                     menuBarViewModel.dismissClipboardSuggestion()
@@ -297,11 +299,11 @@ struct DropdownPanel: View {
                     HStack(spacing: 8) {
                         ZStack {
                             Circle()
-                                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.16))
+                                .fill(accent.opacity(colorScheme == .dark ? 0.22 : 0.16))
                                 .frame(width: 24, height: 24)
                             Image(systemName: "doc.on.clipboard.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(accent)
                         }
 
                         Text("Use Copied Link")
@@ -323,15 +325,15 @@ struct DropdownPanel: View {
                             Text("Paste")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(accent)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background {
                             Capsule(style: .continuous)
-                                .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12))
+                                .fill(accent.opacity(colorScheme == .dark ? 0.20 : 0.12))
                                 .overlay {
                                     Capsule(style: .continuous)
-                                        .strokeBorder(Color.accentColor.opacity(0.40), lineWidth: 0.75)
+                                        .strokeBorder(accent.opacity(colorScheme == .dark ? 0.55 : 0.40), lineWidth: 0.75)
                                 }
                         }
                     }
@@ -516,7 +518,7 @@ struct DropdownPanel: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
                 }
             }
 
@@ -893,19 +895,21 @@ private struct GIFClipEditor: View {
     let pendingSelection: PendingMediaSelection
     let onChange: @MainActor @Sendable (TimeInterval, TimeInterval) -> Void
     let onPreset: @MainActor @Sendable (TimeInterval) -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     private let presets: [TimeInterval] = [3, 5, 10]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 6) {
                     Text("GIF")
                         .font(.system(size: 9, weight: .black))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.16)))
-                        .foregroundStyle(Color.accentColor)
+                        .background(Capsule().fill(accent.opacity(0.18)))
+                        .foregroundStyle(accent)
                     Text("GIF clip")
                         .font(.system(size: 12, weight: .semibold))
                 }
@@ -980,6 +984,7 @@ private struct AudioClipEditor: View {
     let onEndChange: @MainActor @Sendable (String) -> Void
     let onPreset: @MainActor @Sendable (TimeInterval, TimeInterval) -> Void
     let onFormatChange: @MainActor @Sendable (AudioOutputFormat) -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1087,7 +1092,7 @@ private struct AudioClipEditor: View {
                                     RoundedRectangle(cornerRadius: DesignTokens.Radius.small, style: .continuous)
                                         .stroke(pendingSelection.audioFormat == format ? Color.accentColor.opacity(0.4) : Color.clear, lineWidth: 1)
                                 )
-                                .foregroundStyle(pendingSelection.audioFormat == format ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(pendingSelection.audioFormat == format ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : Color.secondary)
                             }
                             .buttonStyle(.plain)
                         }
@@ -1235,15 +1240,16 @@ private struct MediaFormatOptionRow: View {
 
     var body: some View {
         Button(action: action) {
+            let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
             HStack(alignment: .center, spacing: 12) {
                 ZStack {
                     Circle()
-                        .fill(isSelected ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.08))
-                        .frame(width: 26, height: 26)
+                        .fill(isSelected ? accent : Color.primary.opacity(0.08))
+                        .frame(width: 24, height: 24)
 
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    Image(systemName: isSelected ? "checkmark" : "circle")
+                        .font(.system(size: isSelected ? 11 : 15, weight: .bold))
+                        .foregroundStyle(isSelected ? (colorScheme == .dark ? Color.black : Color.white) : Color.secondary)
                 }
 
                 Text(option.label)

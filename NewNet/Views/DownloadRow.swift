@@ -248,7 +248,7 @@ struct DownloadRow: View {
         case .failed: return .red
         case .completed: return .secondary
         case .paused: return .orange
-        default: return .accentColor
+        default: return DesignTokens.Colors.adaptiveAccent(for: colorScheme)
         }
     }
 

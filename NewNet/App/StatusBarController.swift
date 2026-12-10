@@ -149,11 +149,66 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             .sink { [weak self] active in
                 guard let self else { return }
                 self.indicatorView.isKeepAwakeActive = active
-                if let button = self.statusItem.button {
-                    self.applyWidth(self.indicatorView.preferredWidth, to: button)
-                }
+                self.updateIndicatorLayout()
             }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest3(
+            utilitiesCoordinator.speechTranscription.$phase,
+            utilitiesCoordinator.speechTranscription.$audioLevel,
+            utilitiesCoordinator.speechTranscription.modelManager.$runtimeLoadState
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] phase, level, loadState in
+            guard let self else { return }
+            let resolved = Self.resolveMenuBarSpeechPresentation(
+                phase: phase,
+                audioLevel: level,
+                loadState: loadState
+            )
+            self.indicatorView.speechState = resolved.state
+            self.statusItem.button?.toolTip = resolved.toolTip
+            self.updateIndicatorLayout()
+        }
+        .store(in: &cancellables)
+    }
+
+    static func resolveMenuBarSpeechPresentation(
+        phase: SpeechTranscriptionPhase,
+        audioLevel: Float,
+        loadState: SpeechModelRuntimeState
+    ) -> (state: MenuBarSpeechState, toolTip: String?) {
+        switch phase {
+        case .recording:
+            return (.recording(audioLevel: audioLevel), "Listening…")
+        case .transcribing:
+            if loadState.isLoading {
+                return (.loadingModel, "Loading Whisper Large v3 Turbo…")
+            }
+            return (.transcribing, "Transcribing…")
+        case .error(let message):
+            return (.failed, message)
+        case .idle, .completed:
+            switch loadState {
+            case .loading:
+                return (.loadingModel, "Loading Whisper Large v3 Turbo…")
+            case .failed(let message):
+                return (.failed, "Model load failed: \(message)")
+            case .unloaded, .loaded:
+                return (.inactive, nil)
+            }
+        }
+    }
+
+    private func updateIndicatorLayout() {
+        let width = indicatorView.preferredWidth
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            deferredWidth = width
+            updateIndicatorFrame(for: button, width: button.bounds.width)
+            return
+        }
+        applyWidth(width, to: button)
     }
 
     private func observeDismissalEvents() {

@@ -105,6 +105,13 @@ final class AppSettings: ObservableObject {
         static let autoQuitExceptions = "settings.autoQuitExceptions"
         static let browserCookieSource = "settings.browserCookieSource"
         static let customCookiesPath = "settings.customCookiesPath"
+        static let speechTranscriptionEnabled = "settings.speechTranscriptionEnabled"
+        static let speechTranscriptionShortcut = "settings.speechTranscriptionShortcut"
+        static let featureShortcuts = "settings.featureShortcuts"
+        static let speechAutoPasteEnabled = "settings.speechAutoPasteEnabled"
+        static let speechSoundFeedbackEnabled = "settings.speechSoundFeedbackEnabled"
+        static let speechKeepModelReady = "settings.speechKeepModelReady"
+        static let speechModelFirstReadyNotified = "settings.speechModelFirstReadyNotified"
     }
 
     nonisolated static var safariCookiesURL: URL {
@@ -336,6 +343,49 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var speechTranscriptionEnabled: Bool {
+        didSet {
+            defaults.set(speechTranscriptionEnabled, forKey: Keys.speechTranscriptionEnabled)
+        }
+    }
+
+    @Published var speechTranscriptionShortcut: TranscriptionShortcut {
+        didSet {
+            persistSpeechShortcut()
+            overwriteConflictingFeatureShortcuts(with: speechTranscriptionShortcut)
+        }
+    }
+
+    @Published var featureShortcuts: [String: TranscriptionShortcut] {
+        didSet {
+            persistFeatureShortcuts()
+        }
+    }
+
+    @Published var speechAutoPasteEnabled: Bool {
+        didSet {
+            defaults.set(speechAutoPasteEnabled, forKey: Keys.speechAutoPasteEnabled)
+        }
+    }
+
+    @Published var speechSoundFeedbackEnabled: Bool {
+        didSet {
+            defaults.set(speechSoundFeedbackEnabled, forKey: Keys.speechSoundFeedbackEnabled)
+        }
+    }
+
+    @Published var speechKeepModelReady: Bool {
+        didSet {
+            defaults.set(speechKeepModelReady, forKey: Keys.speechKeepModelReady)
+        }
+    }
+
+    @Published var speechModelFirstReadyNotified: Bool {
+        didSet {
+            defaults.set(speechModelFirstReadyNotified, forKey: Keys.speechModelFirstReadyNotified)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -385,6 +435,75 @@ final class AppSettings: ObservableObject {
         let storedCookieSource = defaults.string(forKey: Keys.browserCookieSource)
         browserCookieSource = BrowserCookieSource(rawValue: storedCookieSource ?? "") ?? .safari
         customCookiesPath = defaults.string(forKey: Keys.customCookiesPath) ?? ""
+
+        speechTranscriptionEnabled = defaults.object(forKey: Keys.speechTranscriptionEnabled) as? Bool ?? false
+        speechAutoPasteEnabled = defaults.object(forKey: Keys.speechAutoPasteEnabled) as? Bool ?? true
+        speechSoundFeedbackEnabled = defaults.object(forKey: Keys.speechSoundFeedbackEnabled) as? Bool ?? true
+        speechKeepModelReady = defaults.object(forKey: Keys.speechKeepModelReady) as? Bool ?? false
+        speechModelFirstReadyNotified = defaults.object(forKey: Keys.speechModelFirstReadyNotified) as? Bool ?? false
+
+        let decodedFeatureShortcuts = Self.decodeFeatureShortcuts(from: defaults.data(forKey: Keys.featureShortcuts))
+        let decodedSpeechShortcut = Self.decodeShortcut(from: defaults.data(forKey: Keys.speechTranscriptionShortcut)) ?? .functionKey
+
+        var sanitizedFeatureShortcuts = decodedFeatureShortcuts
+        Self.removeConflicts(for: decodedSpeechShortcut, from: &sanitizedFeatureShortcuts)
+        sanitizedFeatureShortcuts[Self.speechToTextShortcutKey] = decodedSpeechShortcut
+
+        featureShortcuts = sanitizedFeatureShortcuts
+        speechTranscriptionShortcut = decodedSpeechShortcut
+    }
+
+    static let speechToTextShortcutKey = "speechToText"
+
+    func assignSpeechShortcut(_ shortcut: TranscriptionShortcut) {
+        speechTranscriptionShortcut = shortcut
+    }
+
+    func resetSpeechShortcutToDefault() {
+        speechTranscriptionShortcut = .functionKey
+        overwriteConflictingFeatureShortcuts(with: .functionKey)
+    }
+
+    private func overwriteConflictingFeatureShortcuts(with shortcut: TranscriptionShortcut) {
+        var updated = featureShortcuts
+        Self.removeConflicts(for: shortcut, from: &updated)
+        updated[Self.speechToTextShortcutKey] = shortcut
+        if updated != featureShortcuts {
+            featureShortcuts = updated
+        }
+    }
+
+    private static func removeConflicts(for shortcut: TranscriptionShortcut, from map: inout [String: TranscriptionShortcut]) {
+        for key in Array(map.keys) where key != speechToTextShortcutKey {
+            if let existing = map[key], existing.conflicts(with: shortcut) {
+                map.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func persistSpeechShortcut() {
+        if let data = try? JSONEncoder().encode(speechTranscriptionShortcut) {
+            defaults.set(data, forKey: Keys.speechTranscriptionShortcut)
+        }
+    }
+
+    private func persistFeatureShortcuts() {
+        if let data = try? JSONEncoder().encode(featureShortcuts) {
+            defaults.set(data, forKey: Keys.featureShortcuts)
+        }
+    }
+
+    private static func decodeShortcut(from data: Data?) -> TranscriptionShortcut? {
+        guard let data else { return nil }
+        return try? JSONDecoder().decode(TranscriptionShortcut.self, from: data)
+    }
+
+    private static func decodeFeatureShortcuts(from data: Data?) -> [String: TranscriptionShortcut] {
+        guard let data,
+              let decoded = try? JSONDecoder().decode([String: TranscriptionShortcut].self, from: data) else {
+            return [:]
+        }
+        return decoded
     }
 
     func restoreDefaultTabOrder() {

@@ -1,0 +1,381 @@
+import AppKit
+import Combine
+import Foundation
+import UserNotifications
+import os.log
+
+@MainActor
+final class SpeechTranscriptionService: ObservableObject {
+    nonisolated private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "NewNet",
+        category: "SpeechTranscription"
+    )
+
+    @Published var isEnabled: Bool = false {
+        didSet {
+            guard oldValue != isEnabled else { return }
+            applyEnabledState()
+        }
+    }
+
+    @Published private(set) var phase: SpeechTranscriptionPhase = .idle
+    @Published private(set) var lastTranscript: String = ""
+    @Published private(set) var audioLevel: Float = 0
+
+    let settings: AppSettings
+    let modelManager: SpeechModelManager
+    let audioRecorder: any AudioRecordingControlling
+    let shortcutMonitor: GlobalShortcutMonitor
+    let pasteService: PasteInjectionService
+
+    private static let minimumRecordingSampleCount = 4_000 // ~0.25s at 16 kHz
+
+    private let onFirstModelReadyNotification: @MainActor () -> Void
+    private var activeTranscriptionTask: Task<Void, Never>?
+    private var errorResetTask: Task<Void, Never>?
+    private var isStartingRecording = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    var isSessionActive: Bool {
+        isStartingRecording || phase.isRecording || phase.isTranscribing
+    }
+
+    init(
+        settings: AppSettings,
+        modelManager: SpeechModelManager? = nil,
+        audioRecorder: (any AudioRecordingControlling)? = nil,
+        shortcutMonitor: GlobalShortcutMonitor? = nil,
+        pasteService: PasteInjectionService? = nil,
+        onFirstModelReadyNotification: (@MainActor () -> Void)? = nil
+    ) {
+        self.settings = settings
+        self.modelManager = modelManager ?? SpeechModelManager()
+        self.audioRecorder = audioRecorder ?? AudioRecorderService()
+        self.shortcutMonitor = shortcutMonitor ?? GlobalShortcutMonitor(shortcut: settings.speechTranscriptionShortcut)
+        self.pasteService = pasteService ?? PasteInjectionService()
+        self.onFirstModelReadyNotification = onFirstModelReadyNotification ?? {
+            SpeechTranscriptionService.postFirstModelReadyNotification()
+        }
+
+        self.isEnabled = settings.speechTranscriptionEnabled
+
+        self.shortcutMonitor.onTrigger = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.toggleTranscription()
+            }
+        }
+
+        bindDependencies()
+        observeTermination()
+        applyEnabledState()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func bindDependencies() {
+        settings.$speechTranscriptionEnabled
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if self.isEnabled != enabled {
+                    self.isEnabled = enabled
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$speechKeepModelReady
+            .dropFirst()
+            .sink { [weak self] keepReady in
+                self?.applyKeepModelReadyPolicy(keepReady: keepReady)
+            }
+            .store(in: &cancellables)
+
+        settings.$speechTranscriptionShortcut
+            .sink { [weak self] newShortcut in
+                self?.shortcutMonitor.shortcut = newShortcut
+            }
+            .store(in: &cancellables)
+
+        modelManager.$modelState
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .notDownloaded, .downloading:
+                    if self.settings.speechModelFirstReadyNotified {
+                        self.settings.speechModelFirstReadyNotified = false
+                    }
+                case .ready:
+                    self.applyKeepModelReadyPolicy()
+                case .preparing, .failed:
+                    break
+                }
+            }
+            .store(in: &cancellables)
+
+        modelManager.$runtimeLoadState
+            .sink { [weak self] loadState in
+                guard let self else { return }
+                switch loadState {
+                case .loaded:
+                    if self.modelManager.isModelReady && !self.settings.speechModelFirstReadyNotified {
+                        self.settings.speechModelFirstReadyNotified = true
+                        self.onFirstModelReadyNotification()
+                    }
+                case .failed:
+                    self.scheduleFailureAutoClear()
+                case .unloaded, .loading:
+                    break
+                }
+            }
+            .store(in: &cancellables)
+
+        audioRecorder.audioLevelPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] level in
+                guard let self else { return }
+                self.audioLevel = level
+            }
+            .store(in: &cancellables)
+
+        modelManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        audioRecorder.objectWillChangePublisher
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        shortcutMonitor.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    private func observeTermination() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppWillTerminate),
+            name: NSApplication.willTerminateNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAppWillTerminate() {
+        shutdown()
+    }
+
+    func shutdown() {
+        errorResetTask?.cancel()
+        errorResetTask = nil
+        cancelTranscription()
+        shortcutMonitor.isEnabled = false
+        modelManager.unloadFromMemory()
+    }
+
+    private func applyEnabledState() {
+        if isEnabled {
+            if !RuntimeEnvironment.isRunningTests {
+                shortcutMonitor.isEnabled = true
+            }
+            applyKeepModelReadyPolicy()
+        } else {
+            errorResetTask?.cancel()
+            errorResetTask = nil
+            cancelTranscription()
+            shortcutMonitor.isEnabled = false
+            modelManager.unloadFromMemory()
+        }
+    }
+
+    func applyKeepModelReadyPolicy(keepReady: Bool? = nil) {
+        let shouldKeepReady = keepReady ?? settings.speechKeepModelReady
+        guard isEnabled else {
+            if !isSessionActive {
+                modelManager.unloadFromMemory()
+            }
+            return
+        }
+
+        if shouldKeepReady {
+            if modelManager.isModelReady {
+                modelManager.prepareModelInMemory(prewarm: true)
+            }
+        } else if !isSessionActive {
+            modelManager.unloadFromMemory()
+        }
+    }
+
+    func toggleTranscription() {
+        guard settings.speechTranscriptionEnabled || isEnabled else { return }
+
+        switch phase {
+        case .recording:
+            stopAndTranscribe()
+        case .transcribing:
+            return
+        case .idle, .completed, .error:
+            guard !isStartingRecording else { return }
+            startRecordingSession()
+        }
+    }
+
+    func cancelTranscription() {
+        isStartingRecording = false
+        activeTranscriptionTask?.cancel()
+        activeTranscriptionTask = nil
+
+        if audioRecorder.isRecording {
+            audioRecorder.cancelRecording()
+        }
+        audioLevel = 0
+        phase = .idle
+
+        if !isEnabled || !settings.speechKeepModelReady {
+            modelManager.unloadFromMemory()
+        }
+    }
+
+    func copyLastTranscript() {
+        guard !lastTranscript.isEmpty else { return }
+        pasteService.copyToClipboard(lastTranscript)
+    }
+
+    // MARK: - Recording & Transcription Flow
+
+    private func startRecordingSession() {
+        guard modelManager.isModelReady else {
+            let message = "Download Whisper Large v3 Turbo in Settings first."
+            setErrorPhase(message)
+            Self.logger.warning("Cannot start transcription: Whisper Large v3 Turbo not downloaded")
+            return
+        }
+
+        errorResetTask?.cancel()
+        errorResetTask = nil
+        modelManager.clearFailureStateIfNeeded()
+        isStartingRecording = true
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isStartingRecording = false }
+
+            let micGranted = await self.audioRecorder.requestMicrophonePermission()
+            guard self.isEnabled else { return }
+            guard micGranted else {
+                let message = AudioRecorderError.microphonePermissionDenied.localizedDescription
+                self.setErrorPhase(message)
+                return
+            }
+
+            do {
+                try self.audioRecorder.startRecording()
+                self.phase = .recording
+                self.playCueSound(named: "Tink")
+
+                if !self.settings.speechKeepModelReady && !self.modelManager.runtimeLoadState.isLoaded {
+                    self.modelManager.prepareModelInMemory(prewarm: false)
+                }
+            } catch {
+                self.setErrorPhase(error.localizedDescription)
+                Self.logger.error("Failed to start audio capture: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func stopAndTranscribe() {
+        let samples = audioRecorder.stopRecording()
+        playCueSound(named: "Pop")
+
+        guard samples.count >= Self.minimumRecordingSampleCount else {
+            phase = .idle
+            unloadModelIfNotKeptReady()
+            return
+        }
+
+        phase = .transcribing
+
+        activeTranscriptionTask?.cancel()
+        activeTranscriptionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let text = try await self.modelManager.transcribeEnglish(samples: samples)
+                try Task.checkCancellation()
+
+                if text.isEmpty {
+                    self.phase = .idle
+                } else {
+                    self.lastTranscript = text
+                    self.phase = .completed(text)
+
+                    if self.settings.speechAutoPasteEnabled {
+                        _ = self.pasteService.pasteText(text, restorePreviousClipboard: true)
+                    } else {
+                        self.pasteService.copyToClipboard(text)
+                    }
+                }
+            } catch is CancellationError {
+                self.phase = .idle
+            } catch {
+                self.setErrorPhase(error.localizedDescription)
+                Self.logger.error("Transcription failed: \(error.localizedDescription)")
+            }
+
+            self.activeTranscriptionTask = nil
+            self.unloadModelIfNotKeptReady()
+        }
+    }
+
+    private func unloadModelIfNotKeptReady() {
+        guard !isSessionActive else { return }
+        if !isEnabled || !settings.speechKeepModelReady {
+            modelManager.unloadFromMemory()
+        }
+    }
+
+    private func setErrorPhase(_ message: String) {
+        phase = .error(message)
+        scheduleFailureAutoClear()
+    }
+
+    private func scheduleFailureAutoClear() {
+        errorResetTask?.cancel()
+        errorResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, !Task.isCancelled else { return }
+            if case .error = self.phase {
+                self.phase = .idle
+            }
+            self.modelManager.clearFailureStateIfNeeded()
+        }
+    }
+
+    private func playCueSound(named name: String) {
+        guard settings.speechSoundFeedbackEnabled else { return }
+        guard let sound = NSSound(named: NSSound.Name(name)) else { return }
+        sound.volume = 0.35
+        sound.play()
+    }
+
+    private static func postFirstModelReadyNotification() {
+        guard !RuntimeEnvironment.isRunningTests else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Speech-to-Text Ready"
+        content.body = "Speech-to-text transcription is ready in NewNet."
+        content.sound = .default
+
+        let request = UNNotificationRequest(
+            identifier: "newnet.speech.modelReady.\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                logger.debug("Could not post speech-to-text ready notification: \(error.localizedDescription)")
+            }
+        }
+    }
+}

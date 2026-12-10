@@ -10,9 +10,12 @@ struct UtilitiesDashboardView: View {
     @ObservedObject private var scrollInverter: ScrollInverterService
     @ObservedObject private var finderCutPaste: FinderCutPasteService
     @ObservedObject private var quitOnClose: QuitOnCloseService
+    @ObservedObject private var speechTranscription: SpeechTranscriptionService
+    @ObservedObject private var speechModelManager: SpeechModelManager
     @ObservedObject private var permissionsManager = PermissionsManager.shared
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var copiedTranscript = false
 
     init(coordinator: UtilitiesCoordinator, settings: AppSettings, onOpenSettings: (() -> Void)? = nil) {
         self.coordinator = coordinator
@@ -22,6 +25,8 @@ struct UtilitiesDashboardView: View {
         self._scrollInverter = ObservedObject(wrappedValue: coordinator.scrollInverter)
         self._finderCutPaste = ObservedObject(wrappedValue: coordinator.finderCutPaste)
         self._quitOnClose = ObservedObject(wrappedValue: coordinator.quitOnClose)
+        self._speechTranscription = ObservedObject(wrappedValue: coordinator.speechTranscription)
+        self._speechModelManager = ObservedObject(wrappedValue: coordinator.speechTranscription.modelManager)
     }
 
     var body: some View {
@@ -52,6 +57,9 @@ struct UtilitiesDashboardView: View {
             // Keep Awake Card
             keepAwakeCard
 
+            // Speech-to-Text Card
+            speechTranscriptionCard
+
             // Mouse Scroll Inverter Card
             scrollInverterCard
 
@@ -65,7 +73,7 @@ struct UtilitiesDashboardView: View {
     }
 
     private var anyAccessibilityFeatureEnabled: Bool {
-        scrollInverter.isEnabled || finderCutPaste.isEnabled || quitOnClose.isEnabled
+        scrollInverter.isEnabled || finderCutPaste.isEnabled || quitOnClose.isEnabled || speechTranscription.isEnabled
     }
 
     // MARK: - Accessibility Status Banner
@@ -163,24 +171,19 @@ struct UtilitiesDashboardView: View {
                         .foregroundStyle(isAwake ? Color.orange : Color.secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text("Keep Awake")
-                            .font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 6) {
+                    Text("Keep Awake")
+                        .font(.system(size: 13, weight: .semibold))
 
-                        if isAwake {
-                            Text("ACTIVE")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.orange))
-                        }
+                    if isAwake {
+                        Text(keepAwake.remainingTimeFormatted)
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.9) : Color.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange))
                     }
-
-                    Text(isAwake ? "Preventing Mac sleep (\(keepAwake.remainingTimeFormatted))" : "Mac will sleep according to system energy saver")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()
@@ -244,13 +247,8 @@ struct UtilitiesDashboardView: View {
 
             // Clamshell Keep Awake Toggle
             HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Keep awake when lid is closed")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("Prevents Mac sleep or lock when the display lid is shut")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
+                Text("Keep awake when lid is closed")
+                    .font(.system(size: 11, weight: .medium))
 
                 Spacer()
 
@@ -258,16 +256,6 @@ struct UtilitiesDashboardView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
-            }
-
-            if let battery = keepAwake.batteryPercentage {
-                HStack(spacing: 4) {
-                    Image(systemName: keepAwake.isCharging ? "bolt.batteryblock.fill" : "battery.75")
-                        .font(.system(size: 9))
-                    Text("\(battery)% Battery\(keepAwake.isCharging ? " · Charging" : "")")
-                        .font(.system(size: 10))
-                }
-                .foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -278,36 +266,20 @@ struct UtilitiesDashboardView: View {
 
     private var scrollInverterCard: some View {
         let isRunning = scrollInverter.isRunning
+        let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 ZStack {
                     Circle()
-                        .fill(isRunning ? Color.blue.opacity(0.18) : Color.secondary.opacity(0.12))
+                        .fill(isRunning ? accent.opacity(0.18) : Color.secondary.opacity(0.12))
                         .frame(width: 28, height: 28)
                     Image(systemName: "computermouse")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isRunning ? Color.blue : Color.secondary)
+                        .foregroundStyle(isRunning ? accent : Color.secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text("Inverse Mouse Scrolling")
-                            .font(.system(size: 13, weight: .semibold))
-
-                        if isRunning {
-                            Text("ON")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.blue))
-                        }
-                    }
-
-                    Text("Inverts mouse wheel direction; trackpad natural scrolling is preserved")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text("Inverse Mouse Scrolling")
+                    .font(.system(size: 13, weight: .semibold))
 
                 Spacer()
 
@@ -351,25 +323,8 @@ struct UtilitiesDashboardView: View {
                         .foregroundStyle(isRunning ? Color.purple : Color.secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text("Finder Cut & Paste")
-                            .font(.system(size: 13, weight: .semibold))
-
-                        if isRunning {
-                            Text("ON")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.purple))
-                        }
-                    }
-
-                    Text("Enables ⌘X to cut and ⌘V to move files directly in Finder")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text("Finder Cut & Paste")
+                    .font(.system(size: 13, weight: .semibold))
 
                 Spacer()
 
@@ -425,25 +380,8 @@ struct UtilitiesDashboardView: View {
                         .foregroundStyle(isEnabled ? Color.red : Color.secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text("Quit on Close")
-                            .font(.system(size: 13, weight: .semibold))
-
-                        if isEnabled {
-                            Text("ON")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.red))
-                        }
-                    }
-
-                    Text("Terminates macOS apps when their last window is closed")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
+                Text("Quit on Close")
+                    .font(.system(size: 13, weight: .semibold))
 
                 Spacer()
 
@@ -470,5 +408,136 @@ struct UtilitiesDashboardView: View {
         }
         .padding(12)
         .liquidGlassCard()
+    }
+
+    // MARK: - Speech-to-Text Card
+
+    private var speechTranscriptionCard: some View {
+        let isRecording = speechTranscription.phase.isRecording
+        let isLoadingModel = speechModelManager.runtimeLoadState.isLoading
+        let isTranscribing = speechTranscription.phase.isTranscribing && !isLoadingModel
+        let isReady = speechTranscription.isEnabled && speechModelManager.isModelReady
+
+        let badgeColor: Color = if isRecording {
+            .red
+        } else if isLoadingModel {
+            .orange
+        } else if isTranscribing {
+            .accentColor
+        } else if isReady {
+            .green
+        } else if speechTranscription.isEnabled {
+            .orange
+        } else {
+            .secondary
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                ZStack {
+                    Circle()
+                        .fill(speechTranscription.isEnabled ? badgeColor.opacity(0.18) : Color.secondary.opacity(0.12))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: isRecording ? "mic.fill" : "waveform")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(speechTranscription.isEnabled ? badgeColor : Color.secondary)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Speech-to-Text")
+                        .font(.system(size: 13, weight: .semibold))
+
+                    if isRecording {
+                        Text("LISTENING")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.red))
+                    } else if isLoadingModel {
+                        Text("LOADING MODEL")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(colorScheme == .dark ? Color.black.opacity(0.9) : Color.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange))
+                    } else if isTranscribing {
+                        Text("TRANSCRIBING")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.accentColor))
+                    }
+                }
+
+                Spacer()
+
+                speechActionControl
+            }
+
+            if !speechTranscription.lastTranscript.isEmpty {
+                HStack(spacing: 8) {
+                    Text(speechTranscription.lastTranscript)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button(copiedTranscript ? "Copied" : "Copy") {
+                        speechTranscription.copyLastTranscript()
+                        copiedTranscript = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            copiedTranscript = false
+                        }
+                    }
+                    .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
+                    .controlSize(.small)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(12)
+        .liquidGlassCard()
+    }
+
+    @ViewBuilder
+    private var speechActionControl: some View {
+        if !speechTranscription.isEnabled || !speechModelManager.isModelReady {
+            Button("Settings") {
+                onOpenSettings?()
+            }
+            .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
+            .controlSize(.small)
+        } else if speechTranscription.phase.isTranscribing {
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityLabel(
+                    speechModelManager.runtimeLoadState.isLoading
+                        ? "Loading speech model"
+                        : "Transcribing speech"
+                )
+        } else {
+            let isRecording = speechTranscription.phase.isRecording
+            HStack(spacing: 6) {
+                if speechModelManager.runtimeLoadState.isLoading && !isRecording {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Loading speech model")
+                }
+
+                Button {
+                    speechTranscription.toggleTranscription()
+                } label: {
+                    Image(systemName: isRecording ? "stop.fill" : "mic.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isRecording ? Color.red : Color.primary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(LiquidGlassButtonStyle(tint: isRecording ? .red : nil, isCircular: true))
+                .help(isRecording ? "Stop dictation" : "Start dictation")
+                .accessibilityLabel(isRecording ? "Stop speech transcription" : "Start speech transcription")
+            }
+        }
     }
 }

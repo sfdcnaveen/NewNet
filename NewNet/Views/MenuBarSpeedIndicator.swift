@@ -1,5 +1,13 @@
 import AppKit
 
+enum MenuBarSpeechState: Equatable {
+    case inactive
+    case loadingModel
+    case recording(audioLevel: Float)
+    case transcribing
+    case failed
+}
+
 final class MenuBarSpeedIndicator: NSView {
     var snapshot: NetworkSpeedSnapshot = .zero {
         didSet {
@@ -21,6 +29,14 @@ final class MenuBarSpeedIndicator: NSView {
         }
     }
 
+    var speechState: MenuBarSpeechState = .inactive {
+        didSet {
+            if oldValue != speechState {
+                needsDisplay = true
+            }
+        }
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         // Allow clicks to pass through to the status bar button.
         nil
@@ -36,6 +52,11 @@ final class MenuBarSpeedIndicator: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+
+        if speechState != .inactive {
+            drawSpeechState(in: bounds)
+            return
+        }
 
         if let quickText {
             drawQuickText(quickText, in: bounds)
@@ -55,6 +76,7 @@ final class MenuBarSpeedIndicator: NSView {
     private let coffeeIconWidth: CGFloat = 14
     private let coffeeIconHeight: CGFloat = 11
     private let coffeeIconSpacing: CGFloat = 4
+    private let speechWaveformWidth: CGFloat = 18
 
     private var extraCoffeeWidth: CGFloat {
         isKeepAwakeActive ? (coffeeIconWidth + coffeeIconSpacing) : 0
@@ -82,7 +104,9 @@ final class MenuBarSpeedIndicator: NSView {
 
     private var contentWidth: CGFloat {
         let baseWidth: CGFloat
-        if let quickText {
+        if speechState != .inactive {
+            baseWidth = speechWaveformWidth
+        } else if let quickText {
             baseWidth = measuredWidth(for: quickText, font: quickFont)
         } else if snapshot.downloadBytesPerSecond <= 0, snapshot.uploadBytesPerSecond <= 0 {
             baseWidth = measuredWidth(for: "0", font: idleFont)
@@ -94,6 +118,100 @@ final class MenuBarSpeedIndicator: NSView {
         }
 
         return baseWidth + (horizontalInset * 2) + extraCoffeeWidth
+    }
+
+    private func drawSpeechState(in rect: NSRect) {
+        let rightEdge = rect.maxX - horizontalInset - extraCoffeeWidth
+        let originX = rightEdge - speechWaveformWidth
+
+        switch speechState {
+        case .inactive:
+            break
+        case .loadingModel:
+            let dotCount = 3
+            let dotSize: CGFloat = 3
+            let dotSpacing: CGFloat = 3
+            let totalWidth = CGFloat(dotCount) * dotSize + CGFloat(dotCount - 1) * dotSpacing
+            let startX = rightEdge - totalWidth
+            let y = floor((rect.height - dotSize) / 2)
+
+            NSColor.labelColor.withAlphaComponent(0.75).setFill()
+            for index in 0..<dotCount {
+                let x = startX + CGFloat(index) * (dotSize + dotSpacing)
+                let dotRect = NSRect(x: x, y: y, width: dotSize, height: dotSize)
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+        case .recording(let level):
+            let barCount = 5
+            let barWidth: CGFloat = 2
+            let barSpacing: CGFloat = 2
+            let weights: [CGFloat] = [0.45, 0.80, 1.0, 0.75, 0.50]
+            let clamped = min(max(CGFloat(level), 0), 1)
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+            NSColor.labelColor.setFill()
+            for index in 0..<barCount {
+                let barHeight: CGFloat
+                if reduceMotion {
+                    barHeight = 4 + (9 * weights[index])
+                } else {
+                    barHeight = max(4, min(14, 4 + (clamped * 10 * weights[index])))
+                }
+                let x = originX + CGFloat(index) * (barWidth + barSpacing)
+                let y = floor((rect.height - barHeight) / 2)
+                let barRect = NSRect(x: x, y: y, width: barWidth, height: barHeight)
+                NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
+            }
+        case .transcribing:
+            drawMonochromeSymbol(
+                named: "waveform",
+                accessibilityDescription: "Transcribing",
+                rightEdge: rightEdge,
+                in: rect
+            )
+        case .failed:
+            drawMonochromeSymbol(
+                named: "exclamationmark.triangle",
+                accessibilityDescription: "Speech transcription failed",
+                rightEdge: rightEdge,
+                in: rect
+            )
+        }
+
+        drawCoffeeIcon(in: rect)
+    }
+
+    private func drawMonochromeSymbol(
+        named symbolName: String,
+        accessibilityDescription: String,
+        rightEdge: CGFloat,
+        in rect: NSRect
+    ) {
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor.labelColor]))
+        guard let image = NSImage(
+            systemSymbolName: symbolName,
+            accessibilityDescription: accessibilityDescription
+        )?.withSymbolConfiguration(config) else {
+            return
+        }
+
+        let symbolWidth = min(speechWaveformWidth, image.size.width)
+        let symbolHeight = min(14, image.size.height)
+        let iconRect = NSRect(
+            x: rightEdge - symbolWidth,
+            y: floor((rect.height - symbolHeight) / 2),
+            width: symbolWidth,
+            height: symbolHeight
+        )
+        image.draw(
+            in: iconRect,
+            from: NSRect(origin: .zero, size: image.size),
+            operation: .sourceOver,
+            fraction: 1.0,
+            respectFlipped: true,
+            hints: nil
+        )
     }
 
     private func drawQuickText(_ text: String, in rect: NSRect) {

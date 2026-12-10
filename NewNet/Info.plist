@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.5.5</string>
+	<string>1.5.6</string>
 	<key>CFBundleVersion</key>
-	<string>155</string>
+	<string>156</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
@@ -34,5 +34,7 @@
     <string>raryb/jIq3YKdDk0/tvuGavhR/7WqbJkVld+ubnZ/h0=</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>NewNet requires automation permission to detect currently playing music from Apple Music and Spotify for scrobbling.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>NewNet requires microphone access to record your voice for offline speech-to-text transcription.</string>
 </dict>
 </plist>
