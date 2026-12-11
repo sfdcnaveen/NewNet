@@ -9,6 +9,7 @@ struct DownloadRow: View {
     let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -44,6 +45,7 @@ struct DownloadRow: View {
                             Text("•")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                             Text(ByteCountFormatter.compactFileSize(item.downloadedBytes))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
@@ -51,6 +53,7 @@ struct DownloadRow: View {
                             Text("•")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
                             Text(error)
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
@@ -71,7 +74,7 @@ struct DownloadRow: View {
                         .tint(Color.accentColor)
                         .frame(height: 3)
                         .clipShape(Capsule())
-                        .animation(DesignTokens.Animation.progress, value: item.progress)
+                        .animation(reduceMotion ? nil : DesignTokens.Animation.progress, value: item.progress)
 
                     HStack {
                         Text(activeStatusText)
@@ -90,8 +93,8 @@ struct DownloadRow: View {
         .padding(.vertical, 10)
         .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, isHovered: isHovering, isActive: item.isActive)
         .onHover { isHovering = $0 }
-        .animation(DesignTokens.Animation.hover, value: isHovering)
-        .animation(DesignTokens.Animation.transition, value: item.state)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.transition, value: item.state)
     }
 
     private var leadingIcon: some View {
@@ -115,6 +118,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isCircular: true))
+                .accessibilityLabel("Play \(item.fileName)")
                 .help("Play in default player")
 
                 Button(action: onShowInFinder) {
@@ -123,6 +127,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
+                .accessibilityLabel("Show \(item.fileName) in Finder")
                 .help("Show in Finder")
 
                 Button(action: onDelete) {
@@ -131,6 +136,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .secondary, isCircular: true))
+                .accessibilityLabel("Delete \(item.fileName)")
                 .help("Delete downloaded file")
             }
         } else if item.state == .failed {
@@ -141,6 +147,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isCircular: true))
+                .accessibilityLabel("Retry download of \(item.fileName)")
                 .help("Retry download")
 
                 Button(action: onDelete) {
@@ -149,6 +156,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .secondary, isCircular: true))
+                .accessibilityLabel("Delete \(item.fileName)")
                 .help("Delete downloaded file")
             }
         } else {
@@ -159,6 +167,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isCircular: true))
+                .accessibilityLabel(item.state == .paused ? "Resume \(item.fileName)" : "Pause \(item.fileName)")
                 .help(item.state == .paused ? "Resume download" : "Pause download")
 
                 Button(action: onDelete) {
@@ -167,6 +176,7 @@ struct DownloadRow: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: .secondary, isCircular: true))
+                .accessibilityLabel("Cancel download of \(item.fileName)")
                 .help("Cancel download")
             }
         }

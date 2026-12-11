@@ -19,25 +19,33 @@ actor TransferLimiter {
     private var windowStart = Date()
     private var bytesTransferredInWindow = 0
 
-    func awaitPermit(for bytes: Int, limitKBps: Int) async {
-        guard limitKBps > 0 else { return }
+    func awaitPermit(for bytes: Int, limitKBps: Int) async throws {
+        guard limitKBps > 0, bytes > 0 else { return }
 
         let byteLimit = max(limitKBps * 1024, 1024)
+        var remainingBytes = bytes
 
-        while true {
+        while remainingBytes > 0 {
+            try Task.checkCancellation()
+
             let now = Date()
             if now.timeIntervalSince(windowStart) >= 1 {
                 windowStart = now
                 bytesTransferredInWindow = 0
             }
 
-            if bytesTransferredInWindow + bytes <= byteLimit {
-                bytesTransferredInWindow += bytes
-                return
+            let availableInWindow = byteLimit - bytesTransferredInWindow
+            if availableInWindow > 0 {
+                let grant = min(remainingBytes, availableInWindow)
+                bytesTransferredInWindow += grant
+                remainingBytes -= grant
+                if remainingBytes == 0 {
+                    return
+                }
             }
 
-            let remaining = max(0.05, 1 - now.timeIntervalSince(windowStart))
-            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            let sleepDuration = max(0.05, 1 - now.timeIntervalSince(windowStart))
+            try await Task.sleep(nanoseconds: UInt64(sleepDuration * 1_000_000_000))
         }
     }
 }
@@ -352,15 +360,16 @@ final class DownloadManager: ObservableObject {
         let dest = item.destinationURL.standardizedFileURL
         let downloadsDir = downloadsDirectory.standardizedFileURL
 
-        // 1. Destination URL if not pointing directly to downloads directory itself
-        if dest.path != downloadsDir.path && !dest.hasDirectoryPath {
+        // 1. Destination URL if inside downloads directory and not the directory itself
+        if Self.isContained(dest, within: downloadsDir) && !dest.hasDirectoryPath {
             candidateURLs.insert(dest)
         }
 
-        // 2. Candidate inside downloads directory with item.fileName
-        if !item.fileName.isEmpty {
-            let fileInDownloads = downloadsDir.appendingPathComponent(item.fileName).standardizedFileURL
-            if fileInDownloads.path != downloadsDir.path {
+        // 2. Candidate inside downloads directory with sanitized item.fileName
+        let safeName = Self.sanitizedSingleFileName(item.fileName, fallback: "")
+        if !safeName.isEmpty {
+            let fileInDownloads = downloadsDir.appendingPathComponent(safeName).standardizedFileURL
+            if Self.isContained(fileInDownloads, within: downloadsDir) {
                 candidateURLs.insert(fileInDownloads)
             }
         }
@@ -381,7 +390,7 @@ final class DownloadManager: ObservableObject {
         }
 
         // 4. Attempt moving to Trash first (native macOS), falling back to removeItem
-        for fileURL in candidateURLs {
+        for fileURL in candidateURLs where Self.isContained(fileURL, within: downloadsDir) {
             let path = fileURL.path(percentEncoded: false)
             if FileManager.default.fileExists(atPath: path) {
                 do {
@@ -471,17 +480,28 @@ final class DownloadManager: ObservableObject {
     private func prepareNativeDownload(id: UUID) {
         guard let index = indexOfItem(id: id) else { return }
 
+        let sourceURL = items[index].sourceURL
         items[index].state = .preparing
         items[index].errorDescription = nil
         scheduleSave()
 
         preparationTasks[id]?.cancel()
-        preparationTasks[id] = Task { [weak self] in
+        var createdTask: Task<Void, Never>!
+        createdTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.preparationTasks[id] == createdTask {
+                    self.preparationTasks[id] = nil
+                }
+            }
 
             do {
-                let metadata = try await self.fetchMetadata(for: self.items[index].sourceURL)
-                guard let refreshedIndex = self.indexOfItem(id: id) else { return }
+                let metadata = try await self.fetchMetadata(for: sourceURL)
+                try Task.checkCancellation()
+                guard let refreshedIndex = self.indexOfItem(id: id),
+                      self.items[refreshedIndex].state == .preparing else {
+                    return
+                }
 
                 self.items[refreshedIndex].fileName = metadata.fileName
                 self.items[refreshedIndex].destinationURL = self.resolvedDestinationURL(for: metadata.fileName)
@@ -494,12 +514,15 @@ final class DownloadManager: ObservableObject {
                 self.items[refreshedIndex].state = .downloading
                 self.scheduleSave()
                 self.startSegments(for: id)
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
             } catch {
                 self.markFailed(id: id, message: error.localizedDescription)
             }
-
-            self.preparationTasks[id] = nil
         }
+        preparationTasks[id] = createdTask
     }
 
     private func startYTDLPDownload(id: UUID) {
@@ -512,49 +535,59 @@ final class DownloadManager: ObservableObject {
         ytDLPPausedIDs.remove(id)
         scheduleSave()
 
-        Task { [weak self] in
+        preparationTasks[id]?.cancel()
+        var createdTask: Task<Void, Never>!
+        createdTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.preparationTasks[id] == createdTask {
+                    self.preparationTasks[id] = nil
+                }
+            }
 
             do {
                 _ = try await self.ytDLPService.ensureInstalled(settings: self.settings)
+                try Task.checkCancellation()
 
-                let itemRequiresFFmpeg: Bool = await MainActor.run {
-                    guard let currentIndex = self.indexOfItem(id: id) else { return false }
-                    return self.ytDLPService.requiresFFmpeg(for: self.items[currentIndex])
+                guard let currentIndex = self.indexOfItem(id: id),
+                      self.items[currentIndex].state == .preparing else {
+                    return
                 }
+                let itemRequiresFFmpeg = self.ytDLPService.requiresFFmpeg(for: self.items[currentIndex])
                 if itemRequiresFFmpeg {
                     _ = try await self.ytDLPService.ensureFFmpegInstalled()
+                    try Task.checkCancellation()
                 }
 
-                await MainActor.run {
-                    guard let refreshedIndex = self.indexOfItem(id: id) else { return }
-                    guard self.items[refreshedIndex].state != .paused else { return }
+                guard let refreshedIndex = self.indexOfItem(id: id),
+                      self.items[refreshedIndex].state == .preparing,
+                      !self.ytDLPPausedIDs.contains(id) else {
+                    return
+                }
 
-                    self.items[refreshedIndex].state = .downloading
-                    self.scheduleSave()
+                self.items[refreshedIndex].state = .downloading
+                self.scheduleSave()
 
-                    do {
-                        let item = self.items[refreshedIndex]
-                        let task = try self.ytDLPService.startDownload(item: item, settings: self.settings) { [weak self] event in
-                            Task { @MainActor [weak self] in
-                                self?.handleYTDLPEvent(event, for: id)
-                            }
-                        }
-                        self.ytDLPTasks[id] = task
-                    } catch {
-                        self.markFailed(id: id, message: error.localizedDescription)
+                let item = self.items[refreshedIndex]
+                let task = try self.ytDLPService.startDownload(item: item, settings: self.settings) { [weak self] event in
+                    Task { @MainActor [weak self] in
+                        self?.handleYTDLPEvent(event, for: id)
                     }
                 }
+                self.ytDLPTasks[id] = task
+            } catch is CancellationError {
+                return
             } catch {
-                await MainActor.run {
-                    self.markFailed(id: id, message: error.localizedDescription)
-                }
+                self.markFailed(id: id, message: error.localizedDescription)
             }
         }
+        preparationTasks[id] = createdTask
     }
 
     private func pauseYTDLP(id: UUID) {
         guard let index = indexOfItem(id: id) else { return }
+        preparationTasks[id]?.cancel()
+        preparationTasks[id] = nil
         items[index].state = .paused
         items[index].errorDescription = nil
         ytDLPPausedIDs.insert(id)
@@ -688,41 +721,85 @@ final class DownloadManager: ObservableObject {
                 continue
             }
 
-            let task = Task(priority: .utility) { [weak self] in
-                guard let self else { return }
+        let task = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let config = await MainActor.run { self.segmentTransferInputs(downloadID: id, segmentIndex: segment.index) }
+            guard let config else { return }
 
-                do {
-                    try await self.runSegmentDownload(downloadID: id, segmentIndex: segment.index)
-                } catch is CancellationError {
-                    return
-                } catch {
-                    await MainActor.run {
-                        self.markFailed(id: id, message: error.localizedDescription)
+            do {
+                try await Self.streamSegment(
+                    sourceURL: config.sourceURL,
+                    supportsResuming: config.supportsResuming,
+                    segment: config.segment,
+                    session: self.session,
+                    fileStore: self.fileStore,
+                    limiter: self.limiter,
+                    downloadID: id,
+                    limitProvider: { [weak self] in
+                        await MainActor.run { self?.settings.speedLimitKBps ?? 0 }
+                    },
+                    onProgress: { [weak self] deltaBytes in
+                        await MainActor.run {
+                            self?.recordSegmentBytes(deltaBytes, downloadID: id, segmentIndex: segment.index)
+                        }
                     }
+                )
+                await MainActor.run {
+                    self.finishSegment(downloadID: id, segmentIndex: segment.index)
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return
+            } catch {
+                await MainActor.run {
+                    self.markFailed(id: id, message: error.localizedDescription)
                 }
             }
+        }
 
-            segmentTasks[id, default: [:]][segment.index] = task
+                segmentTasks[id, default: [:]][segment.index] = task
         }
     }
 
-    private func runSegmentDownload(downloadID: UUID, segmentIndex: Int) async throws {
-        guard let itemIndex = indexOfItem(id: downloadID) else { return }
-        let item = items[itemIndex]
-        guard let segment = item.segments.first(where: { $0.index == segmentIndex }) else { return }
-        guard !segment.isComplete else { return }
+    private struct SegmentTransferInputs: Sendable {
+        let sourceURL: URL
+        let supportsResuming: Bool
+        let segment: DownloadSegment
+    }
 
+    private func segmentTransferInputs(downloadID: UUID, segmentIndex: Int) -> SegmentTransferInputs? {
+        guard let itemIndex = indexOfItem(id: downloadID) else { return nil }
+        let item = items[itemIndex]
+        guard let segment = item.segments.first(where: { $0.index == segmentIndex }), !segment.isComplete else {
+            return nil
+        }
+        return SegmentTransferInputs(sourceURL: item.sourceURL, supportsResuming: item.supportsResuming, segment: segment)
+    }
+
+    @concurrent
+    nonisolated private static func streamSegment(
+        sourceURL: URL,
+        supportsResuming: Bool,
+        segment: DownloadSegment,
+        session: URLSession,
+        fileStore: SegmentFileStore,
+        limiter: TransferLimiter,
+        downloadID: UUID,
+        limitProvider: @escaping @Sendable () async -> Int,
+        onProgress: @escaping @Sendable (Int64) async -> Void
+    ) async throws {
         try await fileStore.prepareSegment(
             downloadID: downloadID,
-            segmentIndex: segmentIndex,
+            segmentIndex: segment.index,
             preserveExisting: segment.receivedBytes > 0
         )
 
-        var request = URLRequest(url: item.sourceURL)
+        var request = URLRequest(url: sourceURL)
         request.timeoutInterval = 60
 
         let rangeStart = segment.resumeOffset
-        if item.supportsResuming {
+        if supportsResuming {
             if segment.upperBound >= rangeStart {
                 request.setValue("bytes=\(rangeStart)-\(segment.upperBound)", forHTTPHeaderField: "Range")
             } else {
@@ -732,7 +809,7 @@ final class DownloadManager: ObservableObject {
 
         let (bytes, response) = try await session.bytes(for: request)
 
-        if item.supportsResuming,
+        if supportsResuming,
            let httpResponse = response as? HTTPURLResponse,
            httpResponse.statusCode == 200,
            segment.index > 0
@@ -742,46 +819,59 @@ final class DownloadManager: ObservableObject {
 
         var buffer = Data()
         buffer.reserveCapacity(64 * 1024)
+        var pendingProgressBytes: Int64 = 0
+        var lastPublishTime = ContinuousClock.now
 
         for try await byte in bytes {
             try Task.checkCancellation()
             buffer.append(byte)
 
             if buffer.count >= 64 * 1024 {
-                try await flush(buffer, for: downloadID, segmentIndex: segmentIndex)
+                let speedLimit = await limitProvider()
+                try await limiter.awaitPermit(for: buffer.count, limitKBps: speedLimit)
+                try Task.checkCancellation()
+                try await fileStore.append(buffer, downloadID: downloadID, segmentIndex: segment.index)
+                pendingProgressBytes += Int64(buffer.count)
                 buffer.removeAll(keepingCapacity: true)
+
+                let now = ContinuousClock.now
+                if now - lastPublishTime >= .milliseconds(100) {
+                    let delta = pendingProgressBytes
+                    pendingProgressBytes = 0
+                    lastPublishTime = now
+                    await onProgress(delta)
+                }
             }
         }
 
         if !buffer.isEmpty {
-            try await flush(buffer, for: downloadID, segmentIndex: segmentIndex)
+            let speedLimit = await limitProvider()
+            try await limiter.awaitPermit(for: buffer.count, limitKBps: speedLimit)
+            try Task.checkCancellation()
+            try await fileStore.append(buffer, downloadID: downloadID, segmentIndex: segment.index)
+            pendingProgressBytes += Int64(buffer.count)
         }
 
-        await MainActor.run {
-            self.finishSegment(downloadID: downloadID, segmentIndex: segmentIndex)
+        if pendingProgressBytes > 0 {
+            await onProgress(pendingProgressBytes)
         }
     }
 
-    private func flush(_ data: Data, for downloadID: UUID, segmentIndex: Int) async throws {
-        try Task.checkCancellation()
-        await limiter.awaitPermit(for: data.count, limitKBps: settings.speedLimitKBps)
-        try await fileStore.append(data, downloadID: downloadID, segmentIndex: segmentIndex)
-
-        await MainActor.run {
-            guard let itemIndex = self.indexOfItem(id: downloadID) else { return }
-            guard let segmentOffset = self.items[itemIndex].segments.firstIndex(where: { $0.index == segmentIndex }) else {
-                return
-            }
-
-            self.items[itemIndex].segments[segmentOffset].receivedBytes += Int64(data.count)
-            self.items[itemIndex].downloadedBytes += Int64(data.count)
-
-            if self.items[itemIndex].totalBytesExpected == 0 {
-                self.items[itemIndex].totalBytesExpected = self.items[itemIndex].downloadedBytes
-            }
-
-            self.scheduleSave()
+    private func recordSegmentBytes(_ delta: Int64, downloadID: UUID, segmentIndex: Int) {
+        guard delta > 0,
+              let itemIndex = indexOfItem(id: downloadID),
+              let segmentOffset = items[itemIndex].segments.firstIndex(where: { $0.index == segmentIndex }) else {
+            return
         }
+
+        items[itemIndex].segments[segmentOffset].receivedBytes += delta
+        items[itemIndex].downloadedBytes += delta
+
+        if items[itemIndex].totalBytesExpected == 0 {
+            items[itemIndex].totalBytesExpected = items[itemIndex].downloadedBytes
+        }
+
+        scheduleSave()
     }
 
     private func finishSegment(downloadID: UUID, segmentIndex: Int) {
@@ -882,7 +972,8 @@ final class DownloadManager: ObservableObject {
     }
 
     private func metadata(from response: URLResponse, fallbackURL: URL) -> Metadata {
-        let fileName = response.suggestedFilename ?? fallbackURL.lastPathComponent.ifEmpty("Download")
+        let rawName = response.suggestedFilename ?? fallbackURL.lastPathComponent
+        let fileName = Self.sanitizedSingleFileName(rawName, fallback: "Download")
         let totalBytes = max(response.expectedContentLength, 0)
 
         let acceptsRanges: Bool
@@ -896,7 +987,7 @@ final class DownloadManager: ObservableObject {
     }
 
     private func resolvedDestinationURL(for fileName: String) -> URL {
-        let sanitized = fileName.isEmpty ? "Download" : fileName
+        let sanitized = Self.sanitizedSingleFileName(fileName, fallback: "Download")
 
         let fileExtension = URL(fileURLWithPath: sanitized).pathExtension
         let baseName = URL(fileURLWithPath: sanitized).deletingPathExtension().lastPathComponent
@@ -906,12 +997,36 @@ final class DownloadManager: ObservableObject {
 
         while FileManager.default.fileExists(atPath: candidate.path(percentEncoded: false)) {
             let suffix = " \(attempt)"
-            let name = baseName + suffix + (fileExtension.isEmpty ? "" : ".\(fileExtension)")
+            let name = Self.sanitizedSingleFileName(
+                baseName + suffix + (fileExtension.isEmpty ? "" : ".\(fileExtension)"),
+                fallback: "Download \(attempt)"
+            )
             candidate = downloadsDirectory.appendingPathComponent(name)
             attempt += 1
         }
 
         return candidate
+    }
+
+    nonisolated private static func sanitizedSingleFileName(_ rawName: String, fallback: String) -> String {
+        let baseComponent = URL(fileURLWithPath: rawName.replacingOccurrences(of: "\\", with: "/"))
+            .lastPathComponent
+        let stripped = String(baseComponent.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if stripped.isEmpty || stripped == "." || stripped == ".." {
+            return fallback
+        }
+        return stripped
+    }
+
+    nonisolated private static func isContained(_ url: URL, within directoryURL: URL) -> Bool {
+        let basePath = directoryURL.standardizedFileURL.path(percentEncoded: false)
+        let normalizedPrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        let candidatePath = url.standardizedFileURL.path(percentEncoded: false)
+        return candidatePath.hasPrefix(normalizedPrefix)
     }
 
     private func indexOfItem(id: UUID) -> Int? {
@@ -1011,9 +1126,17 @@ final class DownloadManager: ObservableObject {
     private func scheduleSave() {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
-            guard let self else { return }
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            try? self.store.save(self.items)
+            do {
+                try await Task.sleep(nanoseconds: 400_000_000)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            let snapshot = self.items
+            let store = self.store
+            await Task.detached(priority: .utility) {
+                try? store.save(snapshot)
+            }.value
         }
     }
 

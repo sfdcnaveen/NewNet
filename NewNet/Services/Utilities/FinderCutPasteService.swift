@@ -26,6 +26,8 @@ final class FinderCutPasteService: ObservableObject {
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var markedPasteboardChangeCount: Int = 0
+    private var cutGeneration: UInt64 = 0
+    private let appleScriptQueue = DispatchQueue(label: "com.newnet.finder-applescript", qos: .userInitiated)
     private var cancellables: Set<AnyCancellable> = []
 
     // Virtual key codes for ANSI
@@ -57,10 +59,8 @@ final class FinderCutPasteService: ObservableObject {
             .store(in: &cancellables)
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            stop()
-        }
+    isolated deinit {
+        stop()
     }
 
     func toggle() {
@@ -209,12 +209,15 @@ final class FinderCutPasteService: ObservableObject {
     // MARK: - Cut Operation
 
     private func handleCut(event: CGEvent) -> Unmanaged<CGEvent>? {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            let urls = self.fetchFinderSelection()
+        cutGeneration &+= 1
+        let generation = cutGeneration
+
+        appleScriptQueue.async { [weak self] in
+            let urls = Self.fetchFinderSelection()
             guard !urls.isEmpty else { return }
 
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.cutGeneration == generation else { return }
                 self.markedURLs = urls
                 let pb = NSPasteboard.general
                 pb.clearContents()
@@ -243,16 +246,16 @@ final class FinderCutPasteService: ObservableObject {
 
         let urlsToMove = markedURLs
         markedURLs.removeAll()
+        cutGeneration &+= 1
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            guard let targetFolder = self.fetchFinderInsertionLocation() else {
+        appleScriptQueue.async {
+            guard let targetFolder = Self.fetchFinderInsertionLocation() else {
                 finderLogger.warning("Could not determine Finder insertion location for paste")
                 return
             }
 
-            self.moveFiles(urlsToMove, to: targetFolder)
-            DispatchQueue.main.async {
+            Self.moveFiles(urlsToMove, to: targetFolder)
+            Task { @MainActor in
                 NSSound(named: "Blow")?.play()
             }
         }
@@ -263,7 +266,7 @@ final class FinderCutPasteService: ObservableObject {
 
     // MARK: - AppleScript Finder Integration
 
-    nonisolated private func fetchFinderSelection() -> [URL] {
+    nonisolated private static func fetchFinderSelection() -> [URL] {
         let script = """
         tell application "Finder"
             set out to ""
@@ -278,7 +281,7 @@ final class FinderCutPasteService: ObservableObject {
             .map { URL(fileURLWithPath: String($0)) }
     }
 
-    nonisolated private func fetchFinderInsertionLocation() -> URL? {
+    nonisolated private static func fetchFinderInsertionLocation() -> URL? {
         let script = """
         tell application "Finder"
             try
@@ -295,7 +298,7 @@ final class FinderCutPasteService: ObservableObject {
         return URL(fileURLWithPath: result, isDirectory: true)
     }
 
-    nonisolated private func moveFiles(_ urls: [URL], to targetFolder: URL) {
+    nonisolated private static func moveFiles(_ urls: [URL], to targetFolder: URL) {
         let fm = FileManager.default
         var movedCount = 0
 
@@ -317,7 +320,7 @@ final class FinderCutPasteService: ObservableObject {
         finderLogger.info("Successfully moved \(movedCount) of \(urls.count) files to \(targetFolder.path)")
     }
 
-    nonisolated private func generateUniqueURL(for url: URL) -> URL {
+    nonisolated private static func generateUniqueURL(for url: URL) -> URL {
         let fm = FileManager.default
         let ext = url.pathExtension
         let base = url.deletingPathExtension().lastPathComponent
@@ -334,7 +337,7 @@ final class FinderCutPasteService: ObservableObject {
         }
     }
 
-    nonisolated private func runAppleScript(_ source: String) -> String? {
+    nonisolated private static func runAppleScript(_ source: String) -> String? {
         var error: NSDictionary?
         guard let scriptObject = NSAppleScript(source: source) else { return nil }
         let output = scriptObject.executeAndReturnError(&error)

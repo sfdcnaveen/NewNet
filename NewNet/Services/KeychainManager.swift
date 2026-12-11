@@ -1,88 +1,413 @@
-import Foundation
 import CryptoKit
+import Darwin
+import Foundation
+import Security
+import os
 
-/// In-app private encrypted credential storage.
-/// Does not use macOS Keychain, completely eliminating Keychain password prompts and OS modal alerts.
-/// Credentials are encrypted with AES-256-GCM and stored in the user's private Application Support directory
-/// with POSIX 0600 (owner-only) permissions, keeping them completely inaccessible to other apps and users.
-final class KeychainManager: @unchecked Sendable {
+/// Actor-isolated credential manager backed by the macOS Data Protection Keychain (`SecItem*`).
+///
+/// When running in an ad-hoc / unentitled build (where macOS returns `errSecMissingEntitlement`),
+/// falls back to an AES-256-GCM vault inside Application Support encrypted with a per-install
+/// cryptographically random 256-bit master key and atomic `0o600` file creation.
+actor KeychainManager {
     static let shared = KeychainManager()
 
-    private let fileURL: URL
-    private let lock = NSLock()
-    private let symmetricKey: SymmetricKey
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "NewNet",
+        category: "KeychainManager"
+    )
 
-    init(service: String = "com.newnet.app") {
-        let fileManager = FileManager.default
-        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dirURL = appSupport.appendingPathComponent("NewNet", isDirectory: true)
-        try? fileManager.createDirectory(at: dirURL, withIntermediateDirectories: true)
+    private enum BackendMode {
+        case unknown
+        case dataProtectionKeychain
+        case encryptedFileVault
+    }
 
-        let sanitizedService = service.replacingOccurrences(of: "/", with: "-")
-        self.fileURL = dirURL.appendingPathComponent("vault-\(sanitizedService).dat")
+    private enum KeychainAttemptResult<Value> {
+        case succeeded(Value)
+        case missingEntitlement
+        case failed(OSStatus)
+    }
 
-        // Derive stable 256-bit AES key unique to this machine, user, and service
-        let seed = "\(NSUserName())-NewNet-Storage-\(sanitizedService)"
-        let digest = SHA256.hash(data: Data(seed.utf8))
-        self.symmetricKey = SymmetricKey(data: digest)
+    private let service: String
+    private let sanitizedService: String
+    private let storageDirectoryURL: URL?
+    private let legacyVaultURL: URL?
+    private let vaultFileURL: URL?
+    private let masterKeyFileURL: URL?
+    private let forceEncryptedFallback: Bool
+
+    private var backendMode: BackendMode
+    private var cachedMasterKey: SymmetricKey?
+    private var hasCheckedLegacyMigration = false
+
+    init(
+        service: String = "com.newnet.app",
+        storageDirectory: URL? = nil,
+        forceEncryptedFallback: Bool = false
+    ) {
+        self.service = service
+        let sanitized = service.replacingOccurrences(of: "/", with: "-")
+        self.sanitizedService = sanitized
+        self.forceEncryptedFallback = forceEncryptedFallback
+        self.backendMode = forceEncryptedFallback ? .encryptedFileVault : .unknown
+
+        let resolvedDirectory: URL?
+        if let storageDirectory {
+            resolvedDirectory = storageDirectory
+        } else if let appSupport = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) {
+            resolvedDirectory = appSupport.appendingPathComponent("NewNet", isDirectory: true)
+        } else {
+            resolvedDirectory = nil
+        }
+
+        self.storageDirectoryURL = resolvedDirectory
+        if let resolvedDirectory {
+            self.legacyVaultURL = resolvedDirectory.appendingPathComponent("vault-\(sanitized).dat")
+            self.vaultFileURL = resolvedDirectory.appendingPathComponent("vault-v2-\(sanitized).dat")
+            self.masterKeyFileURL = resolvedDirectory.appendingPathComponent(".vault-key-\(sanitized)")
+        } else {
+            self.legacyVaultURL = nil
+            self.vaultFileURL = nil
+            self.masterKeyFileURL = nil
+        }
     }
 
     @discardableResult
     func save(key: String, value: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        migrateLegacyVaultIfNeeded()
 
-        var dict = loadDecryptedDictionary()
-        dict[key] = value
-        return persistEncryptedDictionary(dict)
+        switch backendMode {
+        case .unknown, .dataProtectionKeychain:
+            switch saveToDataProtectionKeychain(key: key, value: value) {
+            case .succeeded:
+                backendMode = .dataProtectionKeychain
+                return true
+            case .missingEntitlement:
+                backendMode = .encryptedFileVault
+                return saveToEncryptedFileVault(key: key, value: value)
+            case .failed:
+                return false
+            }
+        case .encryptedFileVault:
+            return saveToEncryptedFileVault(key: key, value: value)
+        }
     }
 
     func get(key: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
+        migrateLegacyVaultIfNeeded()
 
-        let dict = loadDecryptedDictionary()
-        return dict[key]
+        switch backendMode {
+        case .unknown, .dataProtectionKeychain:
+            switch readFromDataProtectionKeychain(key: key) {
+            case .succeeded(let value):
+                backendMode = .dataProtectionKeychain
+                return value
+            case .missingEntitlement:
+                backendMode = .encryptedFileVault
+                return getFromEncryptedFileVault(key: key)
+            case .failed:
+                return nil
+            }
+        case .encryptedFileVault:
+            return getFromEncryptedFileVault(key: key)
+        }
     }
 
     @discardableResult
     func delete(key: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        migrateLegacyVaultIfNeeded()
 
-        var dict = loadDecryptedDictionary()
+        switch backendMode {
+        case .unknown, .dataProtectionKeychain:
+            switch deleteFromDataProtectionKeychain(key: key) {
+            case .succeeded:
+                backendMode = .dataProtectionKeychain
+                return true
+            case .missingEntitlement:
+                backendMode = .encryptedFileVault
+                return deleteFromEncryptedFileVault(key: key)
+            case .failed:
+                return false
+            }
+        case .encryptedFileVault:
+            return deleteFromEncryptedFileVault(key: key)
+        }
+    }
+
+    // MARK: - Apple Data Protection Keychain (`SecItem*`)
+
+    private func baseKeychainQuery(for key: String) -> [CFString: Any] {
+        [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: key,
+            kSecUseDataProtectionKeychain: true
+        ]
+    }
+
+    private func saveToDataProtectionKeychain(key: String, value: String) -> KeychainAttemptResult<Void> {
+        let data = Data(value.utf8)
+        var addQuery = baseKeychainQuery(for: key)
+        addQuery[kSecValueData] = data
+        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        switch addStatus {
+        case errSecSuccess:
+            return .succeeded(())
+        case errSecDuplicateItem:
+            let updates: [CFString: Any] = [
+                kSecValueData: data,
+                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            ]
+            let updateStatus = SecItemUpdate(
+                baseKeychainQuery(for: key) as CFDictionary,
+                updates as CFDictionary
+            )
+            switch updateStatus {
+            case errSecSuccess:
+                return .succeeded(())
+            case errSecMissingEntitlement:
+                return .missingEntitlement
+            case errSecInteractionNotAllowed:
+                Self.logger.warning("Keychain interaction not allowed while updating \(key, privacy: .public)")
+                return .failed(updateStatus)
+            default:
+                Self.logger.error("SecItemUpdate failed with OSStatus \(updateStatus)")
+                return .failed(updateStatus)
+            }
+        case errSecMissingEntitlement:
+            return .missingEntitlement
+        case errSecInteractionNotAllowed:
+            Self.logger.warning("Keychain interaction not allowed while saving \(key, privacy: .public)")
+            return .failed(addStatus)
+        default:
+            Self.logger.error("SecItemAdd failed with OSStatus \(addStatus)")
+            return .failed(addStatus)
+        }
+    }
+
+    private func readFromDataProtectionKeychain(key: String) -> KeychainAttemptResult<String?> {
+        var query = baseKeychainQuery(for: key)
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        query[kSecReturnData] = true
+
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data,
+                  let string = String(data: data, encoding: .utf8) else {
+                return .succeeded(nil)
+            }
+            return .succeeded(string)
+        case errSecItemNotFound:
+            return .succeeded(nil)
+        case errSecMissingEntitlement:
+            return .missingEntitlement
+        case errSecInteractionNotAllowed:
+            Self.logger.warning("Keychain interaction not allowed while reading \(key, privacy: .public)")
+            return .failed(status)
+        default:
+            Self.logger.error("SecItemCopyMatching failed with OSStatus \(status)")
+            return .failed(status)
+        }
+    }
+
+    private func deleteFromDataProtectionKeychain(key: String) -> KeychainAttemptResult<Void> {
+        let status = SecItemDelete(baseKeychainQuery(for: key) as CFDictionary)
+        switch status {
+        case errSecSuccess, errSecItemNotFound:
+            return .succeeded(())
+        case errSecMissingEntitlement:
+            return .missingEntitlement
+        case errSecInteractionNotAllowed:
+            Self.logger.warning("Keychain interaction not allowed while deleting \(key, privacy: .public)")
+            return .failed(status)
+        default:
+            Self.logger.error("SecItemDelete failed with OSStatus \(status)")
+            return .failed(status)
+        }
+    }
+
+    // MARK: - Hardened Cryptographic Vault Fallback (Unentitled / Ad-Hoc Builds)
+
+    private func saveToEncryptedFileVault(key: String, value: String) -> Bool {
+        var dict = loadEncryptedDictionary()
+        dict[key] = value
+        return persistEncryptedDictionary(dict)
+    }
+
+    private func getFromEncryptedFileVault(key: String) -> String? {
+        loadEncryptedDictionary()[key]
+    }
+
+    private func deleteFromEncryptedFileVault(key: String) -> Bool {
+        var dict = loadEncryptedDictionary()
         dict.removeValue(forKey: key)
         return persistEncryptedDictionary(dict)
     }
 
-    private func loadDecryptedDictionary() -> [String: String] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [:] }
-        guard let data = try? Data(contentsOf: fileURL) else { return [:] }
+    private func loadOrCreateRandomMasterKey() -> SymmetricKey? {
+        if let cachedMasterKey {
+            return cachedMasterKey
+        }
+        guard let storageDirectoryURL, let masterKeyFileURL else {
+            return nil
+        }
+
+        if let existingData = try? Data(contentsOf: masterKeyFileURL),
+           existingData.count == 32 {
+            let key = SymmetricKey(data: existingData)
+            cachedMasterKey = key
+            return key
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: storageDirectoryURL.path(percentEncoded: false)
+            )
+            let newKey = SymmetricKey(size: .bits256)
+            let rawKey = newKey.withUnsafeBytes { Data($0) }
+            try Self.writeAtomicallyOwnerOnly(rawKey, to: masterKeyFileURL)
+            cachedMasterKey = newKey
+            return newKey
+        } catch {
+            Self.logger.error("Failed to create random vault key: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func loadEncryptedDictionary() -> [String: String] {
+        guard let vaultFileURL,
+              FileManager.default.fileExists(atPath: vaultFileURL.path(percentEncoded: false)),
+              let masterKey = loadOrCreateRandomMasterKey(),
+              let data = try? Data(contentsOf: vaultFileURL) else {
+            return [:]
+        }
 
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: data)
-            let decryptedData = try AES.GCM.open(sealedBox, using: symmetricKey)
-            let dict = try JSONDecoder().decode([String: String].self, from: decryptedData)
-            return dict
+            let decryptedData = try AES.GCM.open(sealedBox, using: masterKey)
+            return try JSONDecoder().decode([String: String].self, from: decryptedData)
         } catch {
             return [:]
         }
     }
 
     private func persistEncryptedDictionary(_ dict: [String: String]) -> Bool {
-        do {
-            let jsonData = try JSONEncoder().encode(dict)
-            let sealedBox = try AES.GCM.seal(jsonData, using: symmetricKey)
-            guard let combined = sealedBox.combined else { return false }
-
-            try combined.write(to: fileURL, options: .atomic)
-
-            // Set POSIX permissions to 0600 (read & write by owner ONLY)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
-            return true
-        } catch {
+        guard let storageDirectoryURL,
+              let vaultFileURL,
+              let masterKey = loadOrCreateRandomMasterKey() else {
             return false
         }
+
+        do {
+            try FileManager.default.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true)
+            let jsonData = try JSONEncoder().encode(dict)
+            let sealedBox = try AES.GCM.seal(jsonData, using: masterKey)
+            guard let combined = sealedBox.combined else { return false }
+            try Self.writeAtomicallyOwnerOnly(combined, to: vaultFileURL)
+            return true
+        } catch {
+            Self.logger.error("Failed to persist encrypted vault: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    // MARK: - Legacy Vault Migration
+
+    private func migrateLegacyVaultIfNeeded() {
+        guard !hasCheckedLegacyMigration else { return }
+        hasCheckedLegacyMigration = true
+
+        guard let legacyVaultURL else { return }
+        let legacyPath = legacyVaultURL.path(percentEncoded: false)
+        guard FileManager.default.fileExists(atPath: legacyPath),
+              let legacyData = try? Data(contentsOf: legacyVaultURL) else {
+            return
+        }
+
+        let legacySeed = "\(NSUserName())-NewNet-Storage-\(sanitizedService)"
+        let legacyKey = SymmetricKey(data: SHA256.hash(data: Data(legacySeed.utf8)))
+        guard let sealedBox = try? AES.GCM.SealedBox(combined: legacyData),
+              let decryptedData = try? AES.GCM.open(sealedBox, using: legacyKey),
+              let entries = try? JSONDecoder().decode([String: String].self, from: decryptedData) else {
+            return
+        }
+
+        var migratedAll = true
+        for (entryKey, entryValue) in entries {
+            let saved: Bool
+            if forceEncryptedFallback {
+                saved = saveToEncryptedFileVault(key: entryKey, value: entryValue)
+            } else {
+                switch saveToDataProtectionKeychain(key: entryKey, value: entryValue) {
+                case .succeeded:
+                    backendMode = .dataProtectionKeychain
+                    saved = true
+                case .missingEntitlement:
+                    backendMode = .encryptedFileVault
+                    saved = saveToEncryptedFileVault(key: entryKey, value: entryValue)
+                case .failed:
+                    saved = false
+                }
+            }
+            if !saved {
+                migratedAll = false
+            }
+        }
+
+        if migratedAll {
+            try? FileManager.default.removeItem(at: legacyVaultURL)
+        }
+    }
+
+    private nonisolated static func writeAtomicallyOwnerOnly(_ data: Data, to destinationURL: URL) throws {
+        let directory = destinationURL.deletingLastPathComponent()
+        let tempURL = directory.appendingPathComponent(".tmp-\(UUID().uuidString)")
+        let tempPath = tempURL.path(percentEncoded: false)
+        let destPath = destinationURL.path(percentEncoded: false)
+
+        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var wroteAll = false
+        defer {
+            Darwin.close(fd)
+            if !wroteAll {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, baseAddress.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+
+        guard Darwin.rename(tempPath, destPath) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        wroteAll = true
     }
 }

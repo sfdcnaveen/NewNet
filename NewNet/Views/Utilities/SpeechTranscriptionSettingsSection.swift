@@ -106,7 +106,7 @@ struct SpeechTranscriptionSettingsSection: View {
         .padding(DesignTokens.Spacing.medium)
         .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium)
         .onAppear {
-            modelManager.refreshModelStateFromDisk()
+            modelManager.refreshModelStateFromDiskAsync()
             speechService.audioRecorder.refreshAuthorizationStatus()
             _ = permissionsManager.refresh(prompt: false)
         }
@@ -119,7 +119,7 @@ struct SpeechTranscriptionSettingsSection: View {
                 settings.speechTranscriptionEnabled = newValue
                 if newValue {
                     settings.resetSpeechShortcutToDefault()
-                    modelManager.refreshModelStateFromDisk()
+                    modelManager.refreshModelStateFromDiskAsync()
                 }
             }
         )

@@ -122,42 +122,78 @@ final class TabOrderAndNavigationTests: XCTestCase {
 
 @MainActor
 final class KeychainManagerTests: XCTestCase {
-    private let testService = "com.newnet.test.\(UUID().uuidString)"
+    private var testService: String!
+    private var tempDir: URL!
     private var keychain: KeychainManager!
 
     override func setUp() async throws {
         try await super.setUp()
-        keychain = KeychainManager(service: testService)
+        testService = "com.newnet.test.\(UUID().uuidString)"
+        tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("NewNet-KeychainTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        keychain = KeychainManager(service: testService, storageDirectory: tempDir, forceEncryptedFallback: true)
     }
 
     override func tearDown() async throws {
-        keychain.delete(key: "test_key")
+        if let keychain {
+            _ = await keychain.delete(key: "test_key")
+        }
+        try? FileManager.default.removeItem(at: tempDir)
         try await super.tearDown()
     }
 
-    func testSaveAndRetrieveCredential() {
-        let saved = keychain.save(key: "test_key", value: "secret_token_123")
+    func testSaveAndRetrieveCredential() async {
+        let saved = await keychain.save(key: "test_key", value: "secret_token_123")
         XCTAssertTrue(saved)
 
-        let retrieved = keychain.get(key: "test_key")
+        let retrieved = await keychain.get(key: "test_key")
         XCTAssertEqual(retrieved, "secret_token_123")
     }
 
-    func testDeleteCredential() {
-        keychain.save(key: "test_key", value: "secret_to_delete")
-        let deleted = keychain.delete(key: "test_key")
+    func testDeleteCredential() async {
+        _ = await keychain.save(key: "test_key", value: "secret_to_delete")
+        let deleted = await keychain.delete(key: "test_key")
         XCTAssertTrue(deleted)
 
-        let retrieved = keychain.get(key: "test_key")
+        let retrieved = await keychain.get(key: "test_key")
         XCTAssertNil(retrieved)
     }
 
-    func testOverwriteCredential() {
-        keychain.save(key: "test_key", value: "old_value")
-        keychain.save(key: "test_key", value: "new_value")
+    func testOverwriteCredential() async {
+        _ = await keychain.save(key: "test_key", value: "old_value")
+        _ = await keychain.save(key: "test_key", value: "new_value")
 
-        let retrieved = keychain.get(key: "test_key")
+        let retrieved = await keychain.get(key: "test_key")
         XCTAssertEqual(retrieved, "new_value")
+    }
+
+    func testVaultUsesRandomKeyAndOwnerOnlyPermissionsAndMigratesLegacyVault() async throws {
+        let sanitized = testService.replacingOccurrences(of: "/", with: "-")
+        let legacyURL = tempDir.appendingPathComponent("vault-\(sanitized).dat")
+        let legacySeed = "\(NSUserName())-NewNet-Storage-\(sanitized)"
+        let legacyKey = SymmetricKey(data: SHA256.hash(data: Data(legacySeed.utf8)))
+        let legacyPayload = try JSONEncoder().encode(["migrated_secret": "token_xyz"])
+        let legacySealed = try AES.GCM.seal(legacyPayload, using: legacyKey)
+        XCTAssertNotNil(legacySealed.combined)
+        try legacySealed.combined!.write(to: legacyURL)
+
+        let migrated = await keychain.get(key: "migrated_secret")
+        XCTAssertEqual(migrated, "token_xyz")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path(percentEncoded: false)))
+
+        let v2VaultURL = tempDir.appendingPathComponent("vault-v2-\(sanitized).dat")
+        let masterKeyURL = tempDir.appendingPathComponent(".vault-key-\(sanitized)")
+        let v2Data = try Data(contentsOf: v2VaultURL)
+
+        // Cannot be decrypted with legacy username-derived key
+        let sealedBox = try AES.GCM.SealedBox(combined: v2Data)
+        XCTAssertThrowsError(try AES.GCM.open(sealedBox, using: legacyKey))
+
+        let vaultAttrs = try FileManager.default.attributesOfItem(atPath: v2VaultURL.path(percentEncoded: false))
+        let keyAttrs = try FileManager.default.attributesOfItem(atPath: masterKeyURL.path(percentEncoded: false))
+        XCTAssertEqual((vaultAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual((keyAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }
 }
 
@@ -311,7 +347,14 @@ final class ScrobbleCoordinatorTests: XCTestCase {
         suiteName = "test.newnet.scrobble.\(UUID().uuidString)"
         testDefaults = UserDefaults(suiteName: suiteName)!
         settings = AppSettings(defaults: testDefaults)
-        keychain = KeychainManager(service: "com.newnet.test.\(UUID().uuidString)")
+        let tempVaultDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("NewNet-ScrobbleKeychain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempVaultDir, withIntermediateDirectories: true)
+        keychain = KeychainManager(
+            service: "com.newnet.test.\(UUID().uuidString)",
+            storageDirectory: tempVaultDir,
+            forceEncryptedFallback: true
+        )
         mockDetection = MockMusicDetection()
         mockLastFM = MockLastFM()
         mockListenBrainz = MockListenBrainz()
@@ -331,7 +374,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
     }
 
     func testTrackDetectionAndNowPlaying() async {
-        coordinator.connectLastFMWithSession(username: "testuser", sessionKey: "test_sk")
+        await coordinator.connectLastFMWithSession(
+            username: "testuser",
+            sessionKey: "test_sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         settings.isLastFMEnabled = true
 
         let track = TrackMetadata(
@@ -360,7 +408,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
     }
 
     func testEligibilityAndDuplicatePrevention() async {
-        coordinator.connectLastFMWithSession(username: "testuser", sessionKey: "test_sk")
+        await coordinator.connectLastFMWithSession(
+            username: "testuser",
+            sessionKey: "test_sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         settings.isLastFMEnabled = true
 
         let track = TrackMetadata(
@@ -412,7 +465,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
     }
 
     func testScrobbleFailureDoesNotDuplicateHistory() async {
-        coordinator.connectLastFMWithSession(username: "testuser", sessionKey: "test_sk")
+        await coordinator.connectLastFMWithSession(
+            username: "testuser",
+            sessionKey: "test_sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         settings.isLastFMEnabled = true
         mockLastFM.shouldFail = true
 
@@ -456,9 +514,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
         let username = try await coordinator.completeLastFMBrowserAuth()
         XCTAssertEqual(username, "mock_user")
         XCTAssertTrue(coordinator.lastFMStatus.isConnected)
-        XCTAssertEqual(keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey), "mock_session_key")
-        XCTAssertEqual(keychain.get(key: ScrobbleCoordinator.keyLastFMAPIKey), "custom_key")
-        XCTAssertEqual(keychain.get(key: ScrobbleCoordinator.keyLastFMAPISecret), "custom_secret")
+        let savedSession = await keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey)
+        let savedAPIKey = await keychain.get(key: ScrobbleCoordinator.keyLastFMAPIKey)
+        let savedAPISecret = await keychain.get(key: ScrobbleCoordinator.keyLastFMAPISecret)
+        XCTAssertEqual(savedSession, "mock_session_key")
+        XCTAssertEqual(savedAPIKey, "custom_key")
+        XCTAssertEqual(savedAPISecret, "custom_secret")
     }
 
     func testPlaybackControls() async {
@@ -476,7 +537,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
     }
 
     func testShortTrackNotEligible() async {
-        coordinator.connectLastFMWithSession(username: "testuser", sessionKey: "test_sk")
+        await coordinator.connectLastFMWithSession(
+            username: "testuser",
+            sessionKey: "test_sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         settings.isLastFMEnabled = true
 
         // Track under 30 seconds
@@ -500,7 +566,12 @@ final class ScrobbleCoordinatorTests: XCTestCase {
 
     func testProviderIndependence() async {
         // Connect both Last.fm and ListenBrainz
-        coordinator.connectLastFMWithSession(username: "test_lastfm", sessionKey: "sk")
+        await coordinator.connectLastFMWithSession(
+            username: "test_lastfm",
+            sessionKey: "sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         _ = try? await coordinator.connectListenBrainz(token: "lb_token")
 
         settings.isLastFMEnabled = true
@@ -530,15 +601,59 @@ final class ScrobbleCoordinatorTests: XCTestCase {
         XCTAssertEqual(mockLastFM.scrobbleCallCount, 0)
     }
 
-    func testDisconnectRemovesCredentialsAndDisables() {
-        coordinator.connectLastFMWithSession(username: "lfm_user", sessionKey: "lfm_sk")
+    func testDisconnectRemovesCredentialsAndDisables() async {
+        await coordinator.connectLastFMWithSession(
+            username: "lfm_user",
+            sessionKey: "lfm_sk",
+            apiKey: "test_api_key",
+            apiSecret: "test_api_secret"
+        )
         XCTAssertTrue(coordinator.lastFMStatus.isConnected)
-        XCTAssertEqual(keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey), "lfm_sk")
+        let savedSession = await keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey)
+        XCTAssertEqual(savedSession, "lfm_sk")
 
-        coordinator.disconnectLastFM()
+        await coordinator.disconnectLastFM()
         XCTAssertFalse(coordinator.lastFMStatus.isConnected)
         XCTAssertFalse(settings.isLastFMEnabled)
-        XCTAssertNil(keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey))
+        let deletedSession = await keychain.get(key: ScrobbleCoordinator.keyLastFMSessionKey)
+        XCTAssertNil(deletedSession)
+    }
+
+    func testNoHardcodedLastFMCredentialsWhenNotSaved() async {
+        let effectiveKey = await coordinator.getEffectiveLastFMAPIKey()
+        let effectiveSecret = await coordinator.getEffectiveLastFMAPISecret()
+        XCTAssertNil(effectiveKey)
+        XCTAssertNil(effectiveSecret)
+    }
+
+    func testTransferLimiterSupportsSub64KBLimitsAndCancellation() async throws {
+        let limiter = TransferLimiter()
+        try await limiter.awaitPermit(for: 2048, limitKBps: 10)
+
+        let cancelledTask = Task {
+            // 200 KB at 1 KB/s triggers multi-window sleep that must cancel promptly
+            try await limiter.awaitPermit(for: 200_000, limitKBps: 1)
+        }
+        cancelledTask.cancel()
+        do {
+            try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
+
+    func testBinaryDownloadVerificationRejectsUntrustedURLsAndComputesSHA256() throws {
+        XCTAssertThrowsError(try BinaryDownloadVerification.validateTrustedHTTPSURL(URL(string: "http://github.com/yt-dlp/yt-dlp")!))
+        XCTAssertThrowsError(try BinaryDownloadVerification.validateTrustedHTTPSURL(URL(string: "https://evil.example.com/yt-dlp")!))
+        XCTAssertNoThrow(try BinaryDownloadVerification.validateTrustedHTTPSURL(URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos")!))
+
+        let sampleFile = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("sha-test-\(UUID().uuidString)")
+        try Data("hello newnet".utf8).write(to: sampleFile)
+        defer { try? FileManager.default.removeItem(at: sampleFile) }
+        let digest = try BinaryDownloadVerification.sha256Hex(ofFileAt: sampleFile)
+        let expected = SHA256.hash(data: Data("hello newnet".utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertEqual(digest, expected)
     }
 }
 

@@ -19,6 +19,7 @@ final class ScrobbleCoordinator: ObservableObject {
     private let keychain: KeychainManager
 
     private var pollTimer: Timer?
+    private var isPolling = false
     private var hasScrobbledCurrentTrack = false
     private var hasAttemptedScrobble = false
     private var pendingLastFMAuth: (apiKey: String, apiSecret: String, token: String)?
@@ -36,10 +37,6 @@ final class ScrobbleCoordinator: ObservableObject {
     static let keyListenBrainzToken = "scrobble.listenbrainz.token"
     static let keyListenBrainzUsername = "scrobble.listenbrainz.username"
 
-    // Default API keys for Last.fm (user can also provide their own in Settings)
-    static let defaultLastFMAPIKey = "b25b959554ed76058ac220b7b2e0a026"
-    static let defaultLastFMAPISecret = "425b557753ec22a97e90c763fb7a02b0"
-
     init(
         settings: AppSettings,
         detectionService: MusicDetectionServiceProtocol? = nil,
@@ -53,17 +50,17 @@ final class ScrobbleCoordinator: ObservableObject {
         self.listenBrainzService = listenBrainzService
         self.keychain = keychain
 
-        restoreProviderSessions()
+        Task { [weak self] in
+            await self?.restoreProviderSessions()
+        }
         let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
         if !isTesting {
             startPolling()
         }
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            pollTimer?.invalidate()
-        }
+    isolated deinit {
+        pollTimer?.invalidate()
     }
 
     func startPolling() {
@@ -76,6 +73,9 @@ final class ScrobbleCoordinator: ObservableObject {
     }
 
     func pollPlayback() async {
+        guard !isPolling else { return }
+        isPolling = true
+        defer { isPolling = false }
         let result = await detectionService.detectCurrentPlayback()
         handleDetectionResult(result)
     }
@@ -186,32 +186,36 @@ final class ScrobbleCoordinator: ObservableObject {
         hasSubmittedNowPlaying = true
 
         if settings.isLastFMEnabled, case .connected = lastFMStatus {
-            let apiKey = getEffectiveLastFMAPIKey()
-            let apiSecret = getEffectiveLastFMAPISecret()
-            if let sk = keychain.get(key: Self.keyLastFMSessionKey) {
-                Task {
-                    do {
-                        try await lastFMService.updateNowPlaying(
-                            track: track,
-                            apiKey: apiKey,
-                            apiSecret: apiSecret,
-                            sessionKey: sk
-                        )
-                    } catch {
-                        // Non-fatal, now-playing is best-effort
-                    }
+            Task { [weak self] in
+                guard let self else { return }
+                guard let apiKey = await self.getEffectiveLastFMAPIKey(),
+                      let apiSecret = await self.getEffectiveLastFMAPISecret(),
+                      let sk = await self.keychain.get(key: Self.keyLastFMSessionKey) else {
+                    return
+                }
+                do {
+                    try await self.lastFMService.updateNowPlaying(
+                        track: track,
+                        apiKey: apiKey,
+                        apiSecret: apiSecret,
+                        sessionKey: sk
+                    )
+                } catch {
+                    // Non-fatal, now-playing is best-effort
                 }
             }
         }
 
         if settings.isListenBrainzEnabled, case .connected = listenBrainzStatus {
-            if let token = keychain.get(key: Self.keyListenBrainzToken) {
-                Task {
-                    do {
-                        try await listenBrainzService.updateNowPlaying(track: track, token: token)
-                    } catch {
-                        // Non-fatal, now-playing is best-effort
-                    }
+            Task { [weak self] in
+                guard let self else { return }
+                guard let token = await self.keychain.get(key: Self.keyListenBrainzToken) else {
+                    return
+                }
+                do {
+                    try await self.listenBrainzService.updateNowPlaying(track: track, token: token)
+                } catch {
+                    // Non-fatal, now-playing is best-effort
                 }
             }
         }
@@ -233,9 +237,9 @@ final class ScrobbleCoordinator: ObservableObject {
             var listenBrainzResult: ProviderScrobbleResult?
 
             if lastFMActive {
-                let apiKey = getEffectiveLastFMAPIKey()
-                let apiSecret = getEffectiveLastFMAPISecret()
-                if let sk = keychain.get(key: Self.keyLastFMSessionKey) {
+                if let apiKey = await getEffectiveLastFMAPIKey(),
+                   let apiSecret = await getEffectiveLastFMAPISecret(),
+                   let sk = await keychain.get(key: Self.keyLastFMSessionKey) {
                     do {
                         try await lastFMService.scrobble(
                             track: track,
@@ -248,11 +252,16 @@ final class ScrobbleCoordinator: ObservableObject {
                     } catch {
                         lastFMResult = ProviderScrobbleResult(success: false, message: error.localizedDescription)
                     }
+                } else {
+                    lastFMResult = ProviderScrobbleResult(
+                        success: false,
+                        message: "Last.fm API credentials are missing. Reconnect in Settings."
+                    )
                 }
             }
 
             if listenBrainzActive {
-                if let token = keychain.get(key: Self.keyListenBrainzToken) {
+                if let token = await keychain.get(key: Self.keyListenBrainzToken) {
                     do {
                         try await listenBrainzService.scrobble(
                             track: track,
@@ -283,6 +292,8 @@ final class ScrobbleCoordinator: ObservableObject {
                 if self.scrobbleHistory.count > 50 {
                     self.scrobbleHistory.removeLast()
                 }
+
+                guard self.currentTrack?.isSameTrack(as: track) == true else { return }
 
                 // Check overall status
                 let hasFailure = (lastFMResult?.success == false) || (listenBrainzResult?.success == false)
@@ -359,7 +370,7 @@ final class ScrobbleCoordinator: ObservableObject {
                 apiSecret: pending.apiSecret,
                 token: pending.token
             )
-            connectLastFMWithSession(
+            await connectLastFMWithSession(
                 username: session.username,
                 sessionKey: session.sessionKey,
                 apiKey: pending.apiKey,
@@ -375,19 +386,21 @@ final class ScrobbleCoordinator: ObservableObject {
 
     func cancelLastFMBrowserAuth() {
         pendingLastFMAuth = nil
-        restoreProviderSessions()
+        Task { [weak self] in
+            await self?.restoreProviderSessions()
+        }
     }
 
     // MARK: - Last.fm Account Management
 
-    func connectLastFMWithSession(username: String, sessionKey: String, apiKey: String? = nil, apiSecret: String? = nil) {
-        keychain.save(key: Self.keyLastFMUsername, value: username)
-        keychain.save(key: Self.keyLastFMSessionKey, value: sessionKey)
-        if let apiKey = apiKey, !apiKey.isEmpty {
-            keychain.save(key: Self.keyLastFMAPIKey, value: apiKey)
+    func connectLastFMWithSession(username: String, sessionKey: String, apiKey: String? = nil, apiSecret: String? = nil) async {
+        _ = await keychain.save(key: Self.keyLastFMUsername, value: username)
+        _ = await keychain.save(key: Self.keyLastFMSessionKey, value: sessionKey)
+        if let apiKey, !apiKey.isEmpty {
+            _ = await keychain.save(key: Self.keyLastFMAPIKey, value: apiKey)
         }
-        if let apiSecret = apiSecret, !apiSecret.isEmpty {
-            keychain.save(key: Self.keyLastFMAPISecret, value: apiSecret)
+        if let apiSecret, !apiSecret.isEmpty {
+            _ = await keychain.save(key: Self.keyLastFMAPISecret, value: apiSecret)
         }
 
         settings.lastFMUsername = username
@@ -395,31 +408,37 @@ final class ScrobbleCoordinator: ObservableObject {
         lastFMStatus = .connected(username: username)
     }
 
-    func disconnectLastFM() {
-        keychain.delete(key: Self.keyLastFMUsername)
-        keychain.delete(key: Self.keyLastFMSessionKey)
-        keychain.delete(key: Self.keyLastFMAPIKey)
-        keychain.delete(key: Self.keyLastFMAPISecret)
+    func disconnectLastFM() async {
+        _ = await keychain.delete(key: Self.keyLastFMUsername)
+        _ = await keychain.delete(key: Self.keyLastFMSessionKey)
+        _ = await keychain.delete(key: Self.keyLastFMAPIKey)
+        _ = await keychain.delete(key: Self.keyLastFMAPISecret)
 
         settings.lastFMUsername = ""
         settings.isLastFMEnabled = false
         lastFMStatus = .disconnected
     }
 
-    func getSavedLastFMAPIKey() -> String? {
-        return keychain.get(key: Self.keyLastFMAPIKey)
+    func getSavedLastFMAPIKey() async -> String? {
+        await keychain.get(key: Self.keyLastFMAPIKey)
     }
 
-    func getSavedLastFMAPISecret() -> String? {
-        return keychain.get(key: Self.keyLastFMAPISecret)
+    func getSavedLastFMAPISecret() async -> String? {
+        await keychain.get(key: Self.keyLastFMAPISecret)
     }
 
-    func getEffectiveLastFMAPIKey() -> String {
-        return keychain.get(key: Self.keyLastFMAPIKey) ?? Self.defaultLastFMAPIKey
+    func getEffectiveLastFMAPIKey() async -> String? {
+        guard let key = await keychain.get(key: Self.keyLastFMAPIKey), !key.isEmpty else {
+            return nil
+        }
+        return key
     }
 
-    func getEffectiveLastFMAPISecret() -> String {
-        return keychain.get(key: Self.keyLastFMAPISecret) ?? Self.defaultLastFMAPISecret
+    func getEffectiveLastFMAPISecret() async -> String? {
+        guard let secret = await keychain.get(key: Self.keyLastFMAPISecret), !secret.isEmpty else {
+            return nil
+        }
+        return secret
     }
 
     // MARK: - ListenBrainz Account Management
@@ -428,8 +447,8 @@ final class ScrobbleCoordinator: ObservableObject {
         listenBrainzStatus = .connecting
         do {
             let (_, username) = try await listenBrainzService.validateToken(token)
-            keychain.save(key: Self.keyListenBrainzToken, value: token)
-            keychain.save(key: Self.keyListenBrainzUsername, value: username)
+            _ = await keychain.save(key: Self.keyListenBrainzToken, value: token)
+            _ = await keychain.save(key: Self.keyListenBrainzUsername, value: username)
 
             settings.listenBrainzUsername = username
             settings.isListenBrainzEnabled = true
@@ -441,9 +460,9 @@ final class ScrobbleCoordinator: ObservableObject {
         }
     }
 
-    func disconnectListenBrainz() {
-        keychain.delete(key: Self.keyListenBrainzToken)
-        keychain.delete(key: Self.keyListenBrainzUsername)
+    func disconnectListenBrainz() async {
+        _ = await keychain.delete(key: Self.keyListenBrainzToken)
+        _ = await keychain.delete(key: Self.keyListenBrainzUsername)
 
         settings.listenBrainzUsername = ""
         settings.isListenBrainzEnabled = false
@@ -452,9 +471,9 @@ final class ScrobbleCoordinator: ObservableObject {
 
     // MARK: - Persistence Restoration
 
-    private func restoreProviderSessions() {
-        if let username = keychain.get(key: Self.keyLastFMUsername),
-           let sk = keychain.get(key: Self.keyLastFMSessionKey),
+    private func restoreProviderSessions() async {
+        if let username = await keychain.get(key: Self.keyLastFMUsername),
+           let sk = await keychain.get(key: Self.keyLastFMSessionKey),
            !username.isEmpty, !sk.isEmpty {
             lastFMStatus = .connected(username: username)
             settings.lastFMUsername = username
@@ -462,8 +481,8 @@ final class ScrobbleCoordinator: ObservableObject {
             lastFMStatus = .disconnected
         }
 
-        if let username = keychain.get(key: Self.keyListenBrainzUsername),
-           let token = keychain.get(key: Self.keyListenBrainzToken),
+        if let username = await keychain.get(key: Self.keyListenBrainzUsername),
+           let token = await keychain.get(key: Self.keyListenBrainzToken),
            !username.isEmpty, !token.isEmpty {
             listenBrainzStatus = .connected(username: username)
             settings.listenBrainzUsername = username

@@ -15,6 +15,7 @@ struct UtilitiesDashboardView: View {
     @ObservedObject private var permissionsManager = PermissionsManager.shared
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copiedTranscript = false
 
     init(coordinator: UtilitiesCoordinator, settings: AppSettings, onOpenSettings: (() -> Void)? = nil) {
@@ -45,6 +46,7 @@ struct UtilitiesDashboardView: View {
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Utilities Settings")
                     .help("Utilities Settings")
                 }
             }
@@ -106,7 +108,7 @@ struct UtilitiesDashboardView: View {
                 .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
 
                 Button {
-                    withAnimation(DesignTokens.Animation.transition) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                         _ = permissionsManager.refresh(prompt: false)
                     }
                 } label: {
@@ -189,7 +191,7 @@ struct UtilitiesDashboardView: View {
                 Spacer()
 
                 Button {
-                    withAnimation(DesignTokens.Animation.hover) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.hover) {
                         keepAwake.toggle()
                     }
                 } label: {
@@ -199,24 +201,25 @@ struct UtilitiesDashboardView: View {
                         .frame(width: 26, height: 26)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(tint: isAwake ? .red : nil, isCircular: true))
+                .accessibilityLabel(isAwake ? "Deactivate Keep Awake" : "Activate Keep Awake")
                 .help(isAwake ? "Deactivate Keep Awake" : "Activate Keep Awake")
             }
 
             // Duration selector pills (additive when active countdown)
             HStack(spacing: 6) {
                 let isTimed = isAwake && (keepAwake.remainingSeconds != nil)
-                let durations: [(title: String, mins: Int)] = [
-                    ("∞", 0),
-                    (isTimed ? "+15m" : "15m", 15),
-                    (isTimed ? "+30m" : "30m", 30),
-                    (isTimed ? "+1h" : "1h", 60),
-                    (isTimed ? "+2h" : "2h", 120)
+                let durations: [(title: String, spoken: String, mins: Int)] = [
+                    ("∞", "Indefinite", 0),
+                    (isTimed ? "+15m" : "15m", "15 minutes", 15),
+                    (isTimed ? "+30m" : "30m", "30 minutes", 30),
+                    (isTimed ? "+1h" : "1h", "1 hour", 60),
+                    (isTimed ? "+2h" : "2h", "2 hours", 120)
                 ]
 
                 ForEach(durations, id: \.mins) { item in
                     let isIndefiniteActive = isAwake && keepAwake.remainingSeconds == nil && item.mins == 0
                     Button {
-                        withAnimation(DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                             if item.mins == 0 {
                                 keepAwake.activate(minutes: 0)
                             } else if isTimed {
@@ -236,6 +239,8 @@ struct UtilitiesDashboardView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(item.mins == 0 ? item.spoken : (isTimed ? "Add \(item.spoken)" : "Keep awake for \(item.spoken)"))
+                    .accessibilityAddTraits(isIndefiniteActive ? .isSelected : [])
                 }
 
                 Spacer()
@@ -256,6 +261,7 @@ struct UtilitiesDashboardView: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                    .accessibilityLabel("Keep awake when lid is closed")
             }
         }
         .padding(12)
@@ -286,6 +292,7 @@ struct UtilitiesDashboardView: View {
                 Toggle("", isOn: $scrollInverter.isEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .accessibilityLabel("Inverse Mouse Scrolling")
             }
 
             if (scrollInverter.hasPermissionError || !permissionsManager.isAccessibilityGranted) && scrollInverter.isEnabled {
@@ -331,6 +338,7 @@ struct UtilitiesDashboardView: View {
                 Toggle("", isOn: $finderCutPaste.isEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .accessibilityLabel("Finder Cut & Paste")
             }
 
             if !finderCutPaste.markedURLs.isEmpty {
@@ -388,6 +396,7 @@ struct UtilitiesDashboardView: View {
                 Toggle("", isOn: $quitOnClose.isEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .accessibilityLabel("Quit on Close")
             }
 
             if (quitOnClose.hasPermissionError || !permissionsManager.isAccessibilityGranted) && isEnabled {

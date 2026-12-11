@@ -1,9 +1,7 @@
 import Foundation
 
-final class DownloadStore {
+nonisolated final class DownloadStore: Sendable {
     private let fileURL: URL
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
     init(fileManager: FileManager = .default) {
         let supportURL = try? fileManager.url(
@@ -21,6 +19,7 @@ final class DownloadStore {
     }
 
     func load() -> [DownloadItem] {
+        let decoder = JSONDecoder()
         guard
             let data = try? Data(contentsOf: fileURL),
             let items = try? decoder.decode([DownloadItem].self, from: data)
@@ -32,6 +31,7 @@ final class DownloadStore {
     }
 
     func save(_ items: [DownloadItem]) throws {
+        let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(items)
         try data.write(to: fileURL, options: .atomic)

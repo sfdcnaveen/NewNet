@@ -50,21 +50,33 @@ enum DesignTokens {
 struct LiquidGlassPanelModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.panel, style: .continuous)
+        let isIncreasedContrast = contrast == .increased
         
         if reduceTransparency {
             content
                 .background {
                     shape.fill(Color(nsColor: .windowBackgroundColor))
                 }
+                .overlay {
+                    shape.strokeBorder(
+                        Color(nsColor: .separatorColor).opacity(isIncreasedContrast ? 0.95 : 0.65),
+                        lineWidth: isIncreasedContrast ? 1.5 : 1.0
+                    )
+                }
         } else {
             content
                 .glassEffect(.regular, in: shape)
                 .overlay {
-                    shape.strokeBorder(specularGradient, lineWidth: 1)
+                    if isIncreasedContrast {
+                        shape.strokeBorder(Color.primary.opacity(0.35), lineWidth: 1.25)
+                    } else {
+                        shape.strokeBorder(specularGradient, lineWidth: 1)
+                    }
                 }
                 .shadow(
                     color: colorScheme == .dark ? Color.black.opacity(0.35) : Color.black.opacity(0.12),
@@ -100,44 +112,58 @@ struct LiquidGlassCardModifier: ViewModifier {
     
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
         
         if reduceTransparency {
             content
                 .background {
-                    shape.fill(opaqueFill)
+                    ZStack {
+                        shape.fill(Color(nsColor: .controlBackgroundColor))
+                        if let tint {
+                            shape.fill(tint.opacity(isActive ? 0.24 : 0.12))
+                        } else if isActive {
+                            shape.fill(Color.accentColor.opacity(0.20))
+                        } else if isHovered {
+                            shape.fill(Color.primary.opacity(0.06))
+                        }
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(opaqueBorderColor, lineWidth: strokeWidth)
                 }
         } else if let tint = tint {
             content
                 .glassEffect(.regular.tint(tint.opacity(isActive ? 0.35 : 0.18)), in: shape)
                 .overlay {
-                    shape.strokeBorder(strokeGradient, lineWidth: 0.75)
+                    shape.strokeBorder(strokeGradient, lineWidth: strokeWidth)
                 }
         } else if isActive {
             content
                 .glassEffect(.regular.tint(Color.accentColor.opacity(0.25)), in: shape)
                 .overlay {
-                    shape.strokeBorder(strokeGradient, lineWidth: 0.75)
+                    shape.strokeBorder(strokeGradient, lineWidth: strokeWidth)
                 }
         } else {
             content
                 .glassEffect(.clear, in: shape)
                 .overlay {
-                    shape.strokeBorder(strokeGradient, lineWidth: 0.75)
+                    shape.strokeBorder(strokeGradient, lineWidth: strokeWidth)
                 }
         }
     }
 
-    private var opaqueFill: Color {
-        if isActive {
-            return Color.accentColor.opacity(0.16)
-        } else if isHovered {
-            return Color(nsColor: .controlBackgroundColor).opacity(0.8)
+    private var opaqueBorderColor: Color {
+        if let tint {
+            return tint.opacity(contrast == .increased ? 0.85 : 0.50)
+        } else if isActive {
+            return Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.60)
         } else {
-            return Color(nsColor: .controlBackgroundColor)
+            return contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)
         }
     }
 
@@ -185,47 +211,55 @@ struct LiquidGlassControlModifier: ViewModifier {
     
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
         
         if reduceTransparency {
             content
                 .background {
-                    shape.fill(opaqueFill)
+                    ZStack {
+                        shape.fill(Color(nsColor: .controlBackgroundColor))
+                        if isActive {
+                            shape.fill(Color.accentColor.opacity(0.22))
+                        } else if isHovered {
+                            shape.fill(Color.primary.opacity(0.06))
+                        }
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(
+                        isActive
+                            ? Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.65)
+                            : (contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)),
+                        lineWidth: strokeWidth
+                    )
                 }
         } else if isActive {
             content
                 .glassEffect(.regular.interactive().tint(Color.accentColor.opacity(0.30)), in: shape)
                 .overlay {
-                    shape.strokeBorder(Color.accentColor.opacity(0.60), lineWidth: 0.75)
+                    shape.strokeBorder(Color.accentColor.opacity(contrast == .increased ? 0.85 : 0.60), lineWidth: strokeWidth)
                 }
         } else {
             content
                 .glassEffect(.clear.interactive(), in: shape)
                 .overlay {
-                    shape.strokeBorder(strokeColor, lineWidth: 0.75)
+                    shape.strokeBorder(strokeColor, lineWidth: strokeWidth)
                 }
         }
     }
     
-    private var opaqueFill: Color {
-        if isActive {
-            return Color.accentColor.opacity(0.2)
-        } else if isHovered {
-            return Color(nsColor: .controlBackgroundColor).opacity(0.6)
-        }
-        return Color(nsColor: .controlBackgroundColor)
-    }
-    
     private var strokeColor: Color {
         if isActive {
-            return Color.accentColor.opacity(0.55)
+            return Color.accentColor.opacity(contrast == .increased ? 0.85 : 0.55)
         } else if isHovered {
-            return colorScheme == .dark ? Color.white.opacity(0.30) : Color.white.opacity(0.60)
+            return contrast == .increased ? Color.primary.opacity(0.45) : (colorScheme == .dark ? Color.white.opacity(0.30) : Color.white.opacity(0.60))
         }
-        return colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.35)
+        return contrast == .increased ? Color.primary.opacity(0.28) : (colorScheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.35))
     }
 }
 
@@ -237,34 +271,61 @@ struct LiquidGlassPillModifier: ViewModifier {
     
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = Capsule(style: .continuous)
+        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
         
         if reduceTransparency {
             content
                 .background {
-                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                    ZStack {
+                        shape.fill(Color(nsColor: .controlBackgroundColor))
+                        if let tint {
+                            shape.fill(tint.opacity(isActive ? 0.28 : 0.14))
+                        } else if isActive {
+                            shape.fill(Color.accentColor.opacity(0.24))
+                        }
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(opaquePillBorderColor, lineWidth: strokeWidth)
                 }
         } else if let tint = tint {
             content
                 .glassEffect(.regular.tint(tint.opacity(isActive ? 0.35 : 0.15)), in: shape)
                 .overlay {
-                    shape.strokeBorder(tint.opacity(0.50), lineWidth: 0.75)
+                    shape.strokeBorder(tint.opacity(contrast == .increased ? 0.80 : 0.50), lineWidth: strokeWidth)
                 }
         } else if isActive {
             content
                 .glassEffect(.regular.tint(Color.accentColor.opacity(0.28)), in: shape)
                 .overlay {
-                    shape.strokeBorder(Color.accentColor.opacity(0.60), lineWidth: 0.75)
+                    shape.strokeBorder(Color.accentColor.opacity(contrast == .increased ? 0.85 : 0.60), lineWidth: strokeWidth)
                 }
         } else {
             content
                 .glassEffect(.clear, in: shape)
                 .overlay {
-                    shape.strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.15 : 0.40), lineWidth: 0.75)
+                    shape.strokeBorder(
+                        contrast == .increased
+                            ? Color.primary.opacity(0.32)
+                            : Color.white.opacity(colorScheme == .dark ? 0.15 : 0.40),
+                        lineWidth: strokeWidth
+                    )
                 }
+        }
+    }
+
+    private var opaquePillBorderColor: Color {
+        if let tint {
+            return tint.opacity(contrast == .increased ? 0.85 : 0.55)
+        } else if isActive {
+            return Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.65)
+        } else {
+            return contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)
         }
     }
 }
@@ -281,45 +342,89 @@ struct LiquidGlassButtonStyle: ButtonStyle {
     
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         let resolvedForeground = isProminent
             ? Color.white
             : (tint == .accentColor ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : (tint ?? Color.primary))
+        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
 
         Group {
             if isCircular {
                 let shape = Circle()
-                configuration.label
-                    .foregroundStyle(resolvedForeground)
-                    .glassEffect(
-                        isProminent
-                            ? .regular.interactive().tint(tint ?? Color.accentColor)
-                            : .clear.interactive(),
-                        in: shape
-                    )
-                    .overlay {
-                        shape.strokeBorder(strokeGradient(isPressed: configuration.isPressed), lineWidth: 0.75)
-                    }
+                styledButtonContent(
+                    configuration.label.foregroundStyle(resolvedForeground),
+                    shape: shape,
+                    isPressed: configuration.isPressed,
+                    strokeWidth: strokeWidth
+                )
             } else {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                configuration.label
-                    .foregroundStyle(resolvedForeground)
-                    .padding(.horizontal, horizontalPadding)
-                    .padding(.vertical, verticalPadding)
-                    .glassEffect(
-                        isProminent
-                            ? .regular.interactive().tint(tint ?? Color.accentColor)
-                            : .clear.interactive(),
-                        in: shape
-                    )
-                    .overlay {
-                        shape.strokeBorder(strokeGradient(isPressed: configuration.isPressed), lineWidth: 0.75)
-                    }
+                styledButtonContent(
+                    configuration.label
+                        .foregroundStyle(resolvedForeground)
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, verticalPadding),
+                    shape: shape,
+                    isPressed: configuration.isPressed,
+                    strokeWidth: strokeWidth
+                )
             }
         }
+        .opacity(isEnabled ? 1.0 : 0.45)
         .scaleEffect(!reduceMotion && configuration.isPressed ? 0.94 : 1.0)
-        .animation(DesignTokens.Animation.hover, value: configuration.isPressed)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
+    }
+
+    @ViewBuilder
+    private func styledButtonContent<S: InsettableShape, Content: View>(
+        _ content: Content,
+        shape: S,
+        isPressed: Bool,
+        strokeWidth: CGFloat
+    ) -> some View {
+        if reduceTransparency {
+            content
+                .background {
+                    ZStack {
+                        shape.fill(isProminent ? (tint ?? Color.accentColor) : Color(nsColor: .controlBackgroundColor))
+                        if isPressed {
+                            shape.fill(Color.primary.opacity(0.12))
+                        }
+                    }
+                }
+                .overlay {
+                    shape.strokeBorder(opaqueButtonBorderColor, lineWidth: strokeWidth)
+                }
+        } else {
+            content
+                .glassEffect(
+                    isProminent
+                        ? .regular.interactive().tint(tint ?? Color.accentColor)
+                        : .clear.interactive(),
+                    in: shape
+                )
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(opaqueButtonBorderColor, lineWidth: strokeWidth)
+                    } else {
+                        shape.strokeBorder(strokeGradient(isPressed: isPressed), lineWidth: strokeWidth)
+                    }
+                }
+        }
+    }
+
+    private var opaqueButtonBorderColor: Color {
+        if isProminent {
+            return Color.white.opacity(contrast == .increased ? 0.75 : 0.40)
+        } else if let tint {
+            return tint.opacity(contrast == .increased ? 0.85 : 0.50)
+        } else {
+            return contrast == .increased ? Color.primary.opacity(0.38) : Color(nsColor: .separatorColor)
+        }
     }
 
     private func strokeGradient(isPressed: Bool) -> LinearGradient {
@@ -360,8 +465,8 @@ struct MediaControlGlyphButtonStyle: ButtonStyle {
             )
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.90 : 1.0)
             .onHover { isHovering = $0 }
-            .animation(DesignTokens.Animation.hover, value: isHovering)
-            .animation(DesignTokens.Animation.hover, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
     }
 }
 
@@ -373,7 +478,7 @@ struct ScaleButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(!reduceMotion && configuration.isPressed ? 0.92 : 1.0)
-            .animation(DesignTokens.Animation.hover, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
     }
 }
 

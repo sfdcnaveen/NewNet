@@ -1,5 +1,7 @@
-import Foundation
+import CryptoKit
 import Darwin
+import Foundation
+import os
 
 enum YTDLPEvent {
     case title(String)
@@ -201,11 +203,81 @@ enum YTDLPServiceError: LocalizedError {
     }
 }
 
+nonisolated enum BinaryDownloadVerification {
+    private static let allowedHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
+
+    nonisolated static func validateTrustedHTTPSURL(_ url: URL) throws {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedHosts.contains(host) || host.hasSuffix(".githubusercontent.com") else {
+            throw YTDLPServiceError.installFailed("Refused binary download from untrusted source.")
+        }
+    }
+
+    nonisolated static func sha256Hex(ofFileAt fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = handle.readData(ofLength: 1_048_576)
+            if chunk.isEmpty {
+                return false
+            }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    nonisolated static func fetchExpectedSHA256(from checksumURL: URL, assetName: String) async throws -> String {
+        try validateTrustedHTTPSURL(checksumURL)
+
+        var request = URLRequest(url: checksumURL)
+        request.setValue("NewNet", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200..<300).contains(httpResponse.statusCode),
+              let content = String(data: data, encoding: .utf8) else {
+            throw YTDLPServiceError.installFailed("Unable to verify checksum manifest.")
+        }
+
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { continue }
+            let digest = String(parts[0]).lowercased()
+            let fileName = String(parts[1])
+                .trimmingCharacters(in: CharacterSet(charactersIn: "* "))
+            if (fileName == assetName || fileName.hasSuffix("/\(assetName)")),
+               digest.count == 64,
+               digest.allSatisfy(\.isHexDigit) {
+                return digest
+            }
+        }
+
+        throw YTDLPServiceError.installFailed("Missing SHA-256 checksum for \(assetName).")
+    }
+}
+
 actor YTDLPInstaller {
     private let fileManager = FileManager.default
     private var installTask: Task<URL, Error>?
 
-    func ensureInstalled(targetURL: URL, downloadURL: URL, releaseTag: String, force: Bool = false) async throws -> URL {
+    func ensureInstalled(
+        targetURL: URL,
+        downloadURL: URL,
+        checksumURL: URL?,
+        pinnedSHA256: String?,
+        releaseTag: String,
+        force: Bool = false
+    ) async throws -> URL {
         if !force,
            fileManager.isExecutableFile(atPath: targetURL.path(percentEncoded: false)),
            installedReleaseTag(for: targetURL) == releaseTag
@@ -218,10 +290,35 @@ actor YTDLPInstaller {
         }
 
         let task = Task<URL, Error> {
+            try BinaryDownloadVerification.validateTrustedHTTPSURL(downloadURL)
+
+            let expectedDigest: String
+            if let checksumURL {
+                expectedDigest = try await BinaryDownloadVerification.fetchExpectedSHA256(
+                    from: checksumURL,
+                    assetName: "yt-dlp_macos"
+                )
+            } else if let pinnedSHA256 {
+                expectedDigest = pinnedSHA256.lowercased()
+            } else {
+                throw YTDLPServiceError.installFailed("Missing integrity checksum for yt-dlp.")
+            }
+
             let parentDirectory = targetURL.deletingLastPathComponent()
             try self.fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
 
-            let (temporaryURL, _) = try await URLSession.shared.download(from: downloadURL)
+            let (temporaryURL, response) = try await URLSession.shared.download(from: downloadURL)
+            defer { try? self.fileManager.removeItem(at: temporaryURL) }
+
+            if let httpResponse = response as? HTTPURLResponse,
+               !(200..<300).contains(httpResponse.statusCode) {
+                throw YTDLPServiceError.installFailed("Unexpected HTTP status \(httpResponse.statusCode) downloading yt-dlp.")
+            }
+
+            let actualDigest = try BinaryDownloadVerification.sha256Hex(ofFileAt: temporaryURL)
+            guard actualDigest == expectedDigest else {
+                throw YTDLPServiceError.installFailed("Checksum verification failed for yt-dlp.")
+            }
 
             if self.fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
                 try self.fileManager.removeItem(at: targetURL)
@@ -233,9 +330,6 @@ actor YTDLPInstaller {
                 [.posixPermissions: NSNumber(value: Int16(0o755))],
                 ofItemAtPath: path
             )
-
-            // Remove quarantine extended attribute so macOS Gatekeeper permits execution
-            _ = removexattr(path, "com.apple.quarantine", 0)
 
             try releaseTag.write(to: self.versionMarkerURL(for: targetURL), atomically: true, encoding: .utf8)
 
@@ -268,7 +362,13 @@ actor FFmpegInstaller {
     private let fileManager = FileManager.default
     private var installTask: Task<URL, Error>?
 
-    func ensureInstalled(targetURL: URL, downloadURL: URL, releaseTag: String, force: Bool = false) async throws -> URL {
+    func ensureInstalled(
+        targetURL: URL,
+        downloadURL: URL,
+        expectedSHA256: String,
+        releaseTag: String,
+        force: Bool = false
+    ) async throws -> URL {
         if !force,
            fileManager.isExecutableFile(atPath: targetURL.path(percentEncoded: false)),
            installedReleaseTag(for: targetURL) == releaseTag
@@ -281,10 +381,23 @@ actor FFmpegInstaller {
         }
 
         let task = Task<URL, Error> {
+            try BinaryDownloadVerification.validateTrustedHTTPSURL(downloadURL)
+
             let parentDirectory = targetURL.deletingLastPathComponent()
             try self.fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
 
-            let (temporaryURL, _) = try await URLSession.shared.download(from: downloadURL)
+            let (temporaryURL, response) = try await URLSession.shared.download(from: downloadURL)
+            defer { try? self.fileManager.removeItem(at: temporaryURL) }
+
+            if let httpResponse = response as? HTTPURLResponse,
+               !(200..<300).contains(httpResponse.statusCode) {
+                throw YTDLPServiceError.installFailed("Unexpected HTTP status \(httpResponse.statusCode) downloading ffmpeg.")
+            }
+
+            let actualDigest = try BinaryDownloadVerification.sha256Hex(ofFileAt: temporaryURL)
+            guard actualDigest == expectedSHA256.lowercased() else {
+                throw YTDLPServiceError.installFailed("Checksum verification failed for ffmpeg.")
+            }
 
             if self.fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
                 try self.fileManager.removeItem(at: targetURL)
@@ -296,9 +409,6 @@ actor FFmpegInstaller {
                 [.posixPermissions: NSNumber(value: Int16(0o755))],
                 ofItemAtPath: path
             )
-
-            // Remove quarantine extended attribute so macOS Gatekeeper permits execution
-            _ = removexattr(path, "com.apple.quarantine", 0)
 
             try releaseTag.write(
                 to: self.versionMarkerURL(for: targetURL),
@@ -362,12 +472,16 @@ nonisolated final class YTDLPRunningTask: @unchecked Sendable {
 }
 
 final class YTDLPService {
-    private static let ytDLPReleaseTag = "2026.08.19"
+    private static let ytDLPReleaseTag = "2026.12.06"
     private static let releaseBinaryURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/download/\(ytDLPReleaseTag)/yt-dlp_macos")!
+    private static let releaseChecksumURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/download/\(ytDLPReleaseTag)/SHA2-256SUMS")!
+    private static let ytDLPReleaseSHA256 = "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417"
     private static let ffmpegReleaseTag = "b6.1.1"
     private static let ffmpegDownloadBaseURL = URL(
         string: "https://github.com/eugeneware/ffmpeg-static/releases/download/\(ffmpegReleaseTag)/"
     )!
+    private static let ffmpegArm64SHA256 = "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584"
+    private static let ffmpegX64SHA256 = "ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894"
     private static let supportedHosts = [
         "youtube.com",
         "youtu.be",
@@ -388,6 +502,7 @@ final class YTDLPService {
     ]
 
     private static let directLatestBinaryURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos")!
+    private static let directLatestChecksumURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS")!
 
     private static var bundledYTDLPCandidates: [String] {
         var candidates: [String] = []
@@ -406,20 +521,20 @@ final class YTDLPService {
 
     private static var commonBinaryPaths: [String] {
         [
-            managedBinaryURL.path(percentEncoded: false),
+            optionalManagedBinaryURL?.path(percentEncoded: false),
             "/opt/homebrew/bin/yt-dlp",
             "/usr/local/bin/yt-dlp",
             "/usr/bin/yt-dlp"
-        ] + bundledYTDLPCandidates
+        ].compactMap { $0 } + bundledYTDLPCandidates
     }
 
     private static var commonFFmpegPaths: [String] {
         bundledFFmpegCandidates + [
-            managedFFmpegURL.path(percentEncoded: false),
+            optionalManagedFFmpegURL?.path(percentEncoded: false),
             "/opt/homebrew/bin/ffmpeg",
             "/usr/local/bin/ffmpeg",
             "/usr/bin/ffmpeg"
-        ]
+        ].compactMap { $0 }
     }
 
     private static let installer = YTDLPInstaller()
@@ -445,30 +560,48 @@ final class YTDLPService {
         }
     }
 
-    private static var managedBinaryURL: URL {
-        let supportURL = (try? FileManager.default.url(
+    private static var optionalManagedBinaryURL: URL? {
+        guard let supportURL = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
-        )) ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        ) else {
+            return nil
+        }
 
         return supportURL
             .appendingPathComponent("NewNet/Tools", isDirectory: true)
             .appendingPathComponent("yt-dlp")
     }
 
-    private static var managedFFmpegURL: URL {
-        let supportURL = (try? FileManager.default.url(
+    private static func requireManagedBinaryURL() throws -> URL {
+        guard let url = optionalManagedBinaryURL else {
+            throw YTDLPServiceError.installFailed("Application Support directory is unavailable for yt-dlp.")
+        }
+        return url
+    }
+
+    private static var optionalManagedFFmpegURL: URL? {
+        guard let supportURL = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
-        )) ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        ) else {
+            return nil
+        }
 
         return supportURL
             .appendingPathComponent("NewNet/Tools", isDirectory: true)
             .appendingPathComponent("ffmpeg")
+    }
+
+    private static func requireManagedFFmpegURL() throws -> URL {
+        guard let url = optionalManagedFFmpegURL else {
+            throw YTDLPServiceError.installFailed("Application Support directory is unavailable for ffmpeg.")
+        }
+        return url
     }
 
     private static var bundledFFmpegCandidates: [String] {
@@ -499,9 +632,11 @@ final class YTDLPService {
 #endif
     }
 
-    private static var ffmpegDownloadURL: URL {
-        let assetName = prefersIntelFFmpeg ? "ffmpeg-darwin-x64" : "ffmpeg-darwin-arm64"
-        return ffmpegDownloadBaseURL.appendingPathComponent(assetName)
+    private static var ffmpegDownloadInfo: (url: URL, sha256: String) {
+        if prefersIntelFFmpeg {
+            return (ffmpegDownloadBaseURL.appendingPathComponent("ffmpeg-darwin-x64"), ffmpegX64SHA256)
+        }
+        return (ffmpegDownloadBaseURL.appendingPathComponent("ffmpeg-darwin-arm64"), ffmpegArm64SHA256)
     }
 
     func canHandle(_ url: URL) -> Bool {
@@ -562,15 +697,16 @@ final class YTDLPService {
     func installedVersion(settings: AppSettings) async -> String? {
         guard let binaryURL = resolvedBinaryURL(settings: settings) else { return nil }
 
-        if binaryURL.standardizedFileURL == Self.managedBinaryURL.standardizedFileURL {
-            let markerURL = Self.managedBinaryURL.deletingLastPathComponent().appendingPathComponent(".ytdlp-release")
+        if let managedURL = Self.optionalManagedBinaryURL,
+           binaryURL.standardizedFileURL == managedURL.standardizedFileURL {
+            let markerURL = managedURL.deletingLastPathComponent().appendingPathComponent(".ytdlp-release")
             if let marker = try? String(contentsOf: markerURL, encoding: .utf8) {
                 let trimmed = marker.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty, trimmed != "latest" { return trimmed }
             }
         }
 
-        return executableVersion(at: binaryURL)
+        return await Self.executableVersion(at: binaryURL)
     }
 
     func latestVersion() async throws -> String {
@@ -581,7 +717,8 @@ final class YTDLPService {
         return "latest"
     }
 
-    private func executableVersion(at url: URL) -> String? {
+    @concurrent
+    nonisolated private static func executableVersion(at url: URL) async -> String? {
         let process = Process()
         let output = Pipe()
         process.executableURL = url
@@ -589,28 +726,52 @@ final class YTDLPService {
         process.standardOutput = output
         process.standardError = Pipe()
 
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            let version = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return version?.isEmpty == false ? version : nil
-        } catch {
-            return nil
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let outputTask = Task.detached(priority: .utility) {
+                    output.fileHandleForReading.readDataToEndOfFile()
+                }
+                process.terminationHandler = { proc in
+                    Task.detached(priority: .utility) {
+                        let data = await outputTask.value
+                        guard proc.terminationStatus == 0 else {
+                            continuation.resume(returning: nil)
+                            return
+                        }
+                        let version = String(data: data, encoding: .utf8)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        continuation.resume(returning: version?.isEmpty == false ? version : nil)
+                    }
+                }
+                do {
+                    try process.run()
+                } catch {
+                    outputTask.cancel()
+                    continuation.resume(returning: nil)
+                }
+            }
+        } onCancel: {
+            if process.isRunning {
+                process.terminate()
+            }
         }
     }
 
     private func updateManagedBinary(force: Bool = false) async throws -> URL {
+        let targetURL = try Self.requireManagedBinaryURL()
+
         // Attempt 1: Fetch latest release metadata from GitHub API
         if let release = try? await latestRelease() {
             let downloadURL = release.assets.first(where: { $0.name == "yt-dlp_macos" })?.browserDownloadURL
                 ?? Self.directLatestBinaryURL
+            let checksumURL = release.assets.first(where: { $0.name == "SHA2-256SUMS" })?.browserDownloadURL
+                ?? Self.directLatestChecksumURL
             let releaseTag = release.tagName.isEmpty ? Self.ytDLPReleaseTag : release.tagName
             if let installed = try? await Self.installer.ensureInstalled(
-                targetURL: Self.managedBinaryURL,
+                targetURL: targetURL,
                 downloadURL: downloadURL,
+                checksumURL: checksumURL,
+                pinnedSHA256: nil,
                 releaseTag: releaseTag,
                 force: force
             ) {
@@ -620,8 +781,10 @@ final class YTDLPService {
 
         // Attempt 2: Direct release download URL (avoids GitHub API rate limiting)
         if let installed = try? await Self.installer.ensureInstalled(
-            targetURL: Self.managedBinaryURL,
+            targetURL: targetURL,
             downloadURL: Self.directLatestBinaryURL,
+            checksumURL: Self.directLatestChecksumURL,
+            pinnedSHA256: nil,
             releaseTag: "latest",
             force: force
         ) {
@@ -631,14 +794,16 @@ final class YTDLPService {
         // Attempt 3: Pinned fallback release URL
         do {
             return try await Self.installer.ensureInstalled(
-                targetURL: Self.managedBinaryURL,
+                targetURL: targetURL,
                 downloadURL: Self.releaseBinaryURL,
+                checksumURL: Self.releaseChecksumURL,
+                pinnedSHA256: Self.ytDLPReleaseSHA256,
                 releaseTag: Self.ytDLPReleaseTag,
                 force: force
             )
         } catch {
             throw YTDLPServiceError.installFailed(
-                "NewNet could not download yt-dlp. Check your internet connection and try again."
+                "NewNet could not download or verify yt-dlp. Check your internet connection and try again."
             )
         }
     }
@@ -659,14 +824,17 @@ final class YTDLPService {
         }
 
         do {
+            let targetURL = try Self.requireManagedFFmpegURL()
+            let downloadInfo = Self.ffmpegDownloadInfo
             return try await Self.ffmpegInstaller.ensureInstalled(
-                targetURL: Self.managedFFmpegURL,
-                downloadURL: Self.ffmpegDownloadURL,
+                targetURL: targetURL,
+                downloadURL: downloadInfo.url,
+                expectedSHA256: downloadInfo.sha256,
                 releaseTag: Self.ffmpegReleaseTag
             )
         } catch {
             throw YTDLPServiceError.installFailed(
-                "NewNet could not automatically install ffmpeg. Check your connection and try again."
+                "NewNet could not automatically install and verify ffmpeg. Check your connection and try again."
             )
         }
     }
@@ -682,7 +850,7 @@ final class YTDLPService {
     }
 
     private func resolvedExternalOrBundledFFmpegURL() -> URL? {
-        let managedPath = Self.managedFFmpegURL.path(percentEncoded: false)
+        let managedPath = Self.optionalManagedFFmpegURL?.path(percentEncoded: false)
         for path in Self.commonFFmpegPaths where !path.isEmpty && path != managedPath {
             if FileManager.default.isExecutableFile(atPath: path) {
                 return URL(fileURLWithPath: path)
@@ -984,8 +1152,12 @@ final class YTDLPService {
     func arguments(for item: DownloadItem, settings: AppSettings) -> [String] {
         let downloadsDirectory = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
         let outputTemplate: String
-        let customName = item.fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        var baseName = customName
+        let rawCustomName = item.fileName
+            .replacingOccurrences(of: "\\", with: "/")
+        let lastComponent = URL(fileURLWithPath: rawCustomName).lastPathComponent
+        let customName = String(lastComponent.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var baseName = (customName == "." || customName == "..") ? "" : customName
         for ext in ["mp4", "m4a", "m4r", "mp3", "gif", "webm", "mov", "mkv", "aac", "wav", "flac"] {
             if baseName.lowercased().hasSuffix(".\(ext)") {
                 baseName = String(baseName.dropLast(ext.count + 1))
@@ -1097,59 +1269,83 @@ final class YTDLPService {
     }
 
     private func runInspection(binaryURL: URL, url: URL, cookieConfig: CookieConfiguration) async throws -> Data {
-        let task = Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = binaryURL
+        try await Self.executeInspection(binaryURL: binaryURL, url: url, cookieConfig: cookieConfig)
+    }
 
-            var inspectionArgs = [
-                "--dump-single-json",
-                "--no-playlist",
-                "--no-warnings",
-                "--skip-download"
-            ]
-            if let cookieArgs = cookieConfig.arguments {
-                inspectionArgs += cookieArgs
-            }
-            inspectionArgs.append(url.absoluteString)
-            process.arguments = inspectionArgs
+    @concurrent
+    nonisolated private static func executeInspection(
+        binaryURL: URL,
+        url: URL,
+        cookieConfig: CookieConfiguration
+    ) async throws -> Data {
+        let process = Process()
+        process.executableURL = binaryURL
 
-            process.environment = {
-                var environment = ProcessInfo.processInfo.environment
-                environment["PYTHONIOENCODING"] = "utf-8"
-                return environment
-            }()
+        var inspectionArgs = [
+            "--dump-single-json",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download"
+        ]
+        if let cookieArgs = cookieConfig.arguments {
+            inspectionArgs += cookieArgs
+        }
+        inspectionArgs.append("--")
+        inspectionArgs.append(url.absoluteString)
+        process.arguments = inspectionArgs
 
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        process.environment = {
+            var environment = ProcessInfo.processInfo.environment
+            environment["PYTHONIOENCODING"] = "utf-8"
+            return environment
+        }()
 
-            let stdoutTask = Task.detached(priority: .utility) {
-                stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            }
-            let stderrTask = Task.detached(priority: .utility) {
-                stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            }
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
 
-            try process.run()
-            process.waitUntilExit()
-
-            let stdoutData = await stdoutTask.value
-            let stderrData = await stderrTask.value
-
-            guard process.terminationStatus == 0 else {
-                let rawMessage = String(data: stderrData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .ifEmpty("NewNet could not inspect this link.")
-                    ?? "NewNet could not inspect this link."
-                let humanized = YTDLPHumanError.humanize(rawMessage, cookieConfig: cookieConfig)
-                throw YTDLPServiceError.inspectionFailed(humanized)
-            }
-
-            return stdoutData
+        let stdoutTask = Task.detached(priority: .utility) {
+            stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        let stderrTask = Task.detached(priority: .utility) {
+            stderrPipe.fileHandleForReading.readDataToEndOfFile()
         }
 
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { proc in
+                    Task.detached(priority: .utility) {
+                        let stdoutData = await stdoutTask.value
+                        let stderrData = await stderrTask.value
+
+                        guard proc.terminationStatus == 0 else {
+                            let rawMessage = String(data: stderrData, encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                .ifEmpty("NewNet could not inspect this link.")
+                                ?? "NewNet could not inspect this link."
+                            let humanized = YTDLPHumanError.humanize(rawMessage, cookieConfig: cookieConfig)
+                            continuation.resume(throwing: YTDLPServiceError.inspectionFailed(humanized))
+                            return
+                        }
+
+                        continuation.resume(returning: stdoutData)
+                    }
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    stdoutTask.cancel()
+                    stderrTask.cancel()
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
     }
 
     private func extractJSONObject(from data: Data) -> Data {
@@ -1466,7 +1662,7 @@ final class YTDLPService {
         format.acodec?.nilIfNone
     }
 
-    private static func handleStandardOutput(_ line: String, onEvent: @escaping @Sendable (YTDLPEvent) -> Void) {
+    nonisolated private static func handleStandardOutput(_ line: String, onEvent: @escaping @Sendable (YTDLPEvent) -> Void) {
         if line.hasPrefix("TITLE:") {
             let title = String(line.dropFirst("TITLE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return }
@@ -1518,7 +1714,7 @@ final class YTDLPService {
     }
 }
 
-private func parseFFmpegProgressLine(_ line: String) -> Int64? {
+nonisolated private func parseFFmpegProgressLine(_ line: String) -> Int64? {
     let pattern = #"size=\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)"#
     if let match = firstRegexMatch(pattern: pattern, in: line) {
         return sizeToBytes(value: match.group(1), unit: match.group(2))
@@ -1526,7 +1722,7 @@ private func parseFFmpegProgressLine(_ line: String) -> Int64? {
     return nil
 }
 
-private func parseLegacyProgressLine(_ line: String) -> (downloadedBytes: Int64, totalBytes: Int64?)? {
+nonisolated private func parseLegacyProgressLine(_ line: String) -> (downloadedBytes: Int64, totalBytes: Int64?)? {
     guard line.contains("[download]") else { return nil }
 
     let percentPattern = #"([0-9]+(?:\.[0-9]+)?)%\s+of\s+~?\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)"#
@@ -1567,14 +1763,14 @@ private func parseLegacyProgressLine(_ line: String) -> (downloadedBytes: Int64,
     return nil
 }
 
-private func firstRegexMatch(pattern: String, in text: String) -> RegexMatch? {
+nonisolated private func firstRegexMatch(pattern: String, in text: String) -> RegexMatch? {
     guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
     let range = NSRange(text.startIndex..<text.endIndex, in: text)
     guard let match = regex.firstMatch(in: text, options: [], range: range) else { return nil }
     return RegexMatch(match: match, text: text)
 }
 
-private struct RegexMatch {
+nonisolated private struct RegexMatch {
     let match: NSTextCheckingResult
     let text: String
 
@@ -1584,7 +1780,7 @@ private struct RegexMatch {
     }
 }
 
-private func sizeToBytes(value: String, unit: String) -> Int64? {
+nonisolated private func sizeToBytes(value: String, unit: String) -> Int64? {
     guard let numeric = Double(value) else { return nil }
     let normalized = unit.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let multiplier: Double
@@ -1613,7 +1809,7 @@ private func sizeToBytes(value: String, unit: String) -> Int64? {
     return Int64((numeric * multiplier).rounded())
 }
 
-private func parseByteValue(_ raw: String?) -> Int64? {
+nonisolated private func parseByteValue(_ raw: String?) -> Int64? {
     guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let lowered = raw.lowercased()
     if lowered == "na" || lowered == "nan" || lowered == "inf" {
@@ -1625,14 +1821,14 @@ private func parseByteValue(_ raw: String?) -> Int64? {
     return nil
 }
 
-private func parseFormattedByteValue(_ raw: String?) -> Int64? {
+nonisolated private func parseFormattedByteValue(_ raw: String?) -> Int64? {
     guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let pattern = #"([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B|B)"#
     guard let match = firstRegexMatch(pattern: pattern, in: raw) else { return nil }
     return sizeToBytes(value: match.group(1), unit: match.group(2))
 }
 
-private func parsePercentValue(_ raw: String?) -> Double? {
+nonisolated private func parsePercentValue(_ raw: String?) -> Double? {
     guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
     let normalized = raw.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
     guard let percent = Double(normalized), percent.isFinite else { return nil }
@@ -1851,53 +2047,75 @@ struct YTDLPInspectionFormat: Decodable, Sendable {
 }
 
 nonisolated private final class LineAccumulator: @unchecked Sendable {
-    private var buffer = Data()
-    private let onLine: (String) -> Void
+    private struct State {
+        var buffer = Data()
+        var lastSignificantLine: String?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let onLine: @Sendable (String) -> Void
     private let trackSignificantLine: Bool
 
-    var lastSignificantLine: String?
+    var lastSignificantLine: String? {
+        state.withLock { $0.lastSignificantLine }
+    }
 
-    init(trackSignificantLine: Bool = true, onLine: @escaping (String) -> Void = { _ in }) {
+    init(trackSignificantLine: Bool = true, onLine: @escaping @Sendable (String) -> Void = { _ in }) {
         self.onLine = onLine
         self.trackSignificantLine = trackSignificantLine
     }
 
     func append(_ data: Data) {
-        buffer.append(data)
-        flushLines()
+        let emittedLines = state.withLock { state -> [String] in
+            state.buffer.append(data)
+            return Self.drainLines(from: &state, trackSignificantLine: trackSignificantLine)
+        }
+        for line in emittedLines {
+            onLine(line)
+        }
     }
 
     func finish() {
-        guard !buffer.isEmpty else { return }
-        emit(buffer)
-        buffer.removeAll(keepingCapacity: false)
-    }
-
-    private func flushLines() {
-        while let lineBreakIndex = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-            let line = buffer.prefix(upTo: lineBreakIndex)
-            emit(line)
-            buffer.removeSubrange(...lineBreakIndex)
+        let trailingLine = state.withLock { state -> String? in
+            guard !state.buffer.isEmpty else { return nil }
+            let remaining = state.buffer
+            state.buffer.removeAll(keepingCapacity: false)
+            return Self.extractLine(from: remaining, state: &state, trackSignificantLine: trackSignificantLine)
+        }
+        if let trailingLine {
+            onLine(trailingLine)
         }
     }
 
-    private func emit<T: DataProtocol>(_ data: T) {
-        guard let line = String(data: Data(data), encoding: .utf8)?
+    private static func drainLines(from state: inout State, trackSignificantLine: Bool) -> [String] {
+        var results: [String] = []
+        while let lineBreakIndex = state.buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let slice = Data(state.buffer.prefix(upTo: lineBreakIndex))
+            state.buffer.removeSubrange(...lineBreakIndex)
+            if let line = extractLine(from: slice, state: &state, trackSignificantLine: trackSignificantLine) {
+                results.append(line)
+            }
+        }
+        return results
+    }
+
+    private static func extractLine(from data: Data, state: inout State, trackSignificantLine: Bool) -> String? {
+        guard let line = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !line.isEmpty
         else {
-            return
+            return nil
         }
 
         if trackSignificantLine && !line.hasPrefix("[debug]") {
-            lastSignificantLine = line
+            state.lastSignificantLine = line
         }
 
-        onLine(line)
+        return line
     }
 }
 
-private extension Array {
+nonisolated private extension Array {
     subscript(safe index: Int) -> Element? {
         indices.contains(index) ? self[index] : nil
     }

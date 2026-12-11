@@ -32,6 +32,7 @@ final class SpeedTestService: ObservableObject {
 
     private let defaults: UserDefaults
     private var task: Task<Void, Never>?
+    private var activeRunID = UUID()
     private let endpoint = URL(string: "https://speed.cloudflare.com")!
     private let historyKey = "network.speedTest.history"
 
@@ -49,24 +50,33 @@ final class SpeedTestService: ObservableObject {
     func start() {
         guard !isRunning else { return }
         task?.cancel()
+        let runID = UUID()
+        activeRunID = runID
         task = Task { [weak self] in
-            await self?.run()
+            await self?.run(runID: runID)
         }
     }
 
     func cancel() {
+        activeRunID = UUID()
         task?.cancel()
         task = nil
         phase = .idle
         progress = 0
     }
 
-    private func run() async {
+    private func run(runID: UUID) async {
+        defer {
+            if activeRunID == runID {
+                task = nil
+            }
+        }
         do {
             phase = .latency
             progress = 0.05
             let samples = try await measureLatencySamples()
             try Task.checkCancellation()
+            guard activeRunID == runID else { return }
             latencyMilliseconds = samples.average
             jitterMilliseconds = samples.jitter
 
@@ -74,12 +84,14 @@ final class SpeedTestService: ObservableObject {
             progress = 0.25
             let download = try await measureDownload()
             try Task.checkCancellation()
+            guard activeRunID == runID else { return }
             downloadMegabitsPerSecond = download
 
             phase = .upload
             progress = 0.65
             let upload = try await measureUpload()
             try Task.checkCancellation()
+            guard activeRunID == runID else { return }
             uploadMegabitsPerSecond = upload
 
             let result = SpeedTestResult(
@@ -97,13 +109,21 @@ final class SpeedTestService: ObservableObject {
             progress = 1
             phase = .complete
         } catch is CancellationError {
-            phase = .idle
-            progress = 0
+            if activeRunID == runID {
+                phase = .idle
+                progress = 0
+            }
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            if activeRunID == runID {
+                phase = .idle
+                progress = 0
+            }
         } catch {
-            phase = .failed(error.localizedDescription)
-            progress = 0
+            if activeRunID == runID {
+                phase = .failed(error.localizedDescription)
+                progress = 0
+            }
         }
-        task = nil
     }
 
     private func measureLatencySamples() async throws -> (average: Double, jitter: Double) {

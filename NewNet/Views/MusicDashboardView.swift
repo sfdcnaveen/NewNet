@@ -3,6 +3,8 @@ import AppKit
 
 struct MusicDashboardView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject var scrobbleCoordinator: ScrobbleCoordinator
     @ObservedObject var settings: AppSettings
     var onOpenSettings: (() -> Void)?
@@ -30,6 +32,7 @@ struct MusicDashboardView: View {
                         .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Music Scrobbling Settings")
                 .help("Music Scrobbling Settings")
             }
         }
@@ -93,9 +96,10 @@ struct MusicDashboardView: View {
     @ViewBuilder
     private var topRightStatusIndicator: some View {
         if !scrobbleCoordinator.playbackState.isPlaying {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 7, height: 7)
+            Image(systemName: "pause.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.orange)
+                .accessibilityLabel("Paused")
         } else {
             switch scrobbleCoordinator.submissionStatus {
             case .idle:
@@ -104,24 +108,30 @@ struct MusicDashboardView: View {
                 Image(systemName: "eye.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
+                    .accessibilityLabel("Track detected")
             case .playing:
                 Image(systemName: "music.note")
                     .font(.system(size: 11))
                     .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
+                    .accessibilityLabel("Playing")
             case .waitingForEligibility:
                 ProgressView()
                     .controlSize(.mini)
+                    .accessibilityLabel("Waiting to scrobble")
             case .scrobbled:
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(.green)
+                    .accessibilityLabel("Scrobbled")
             case .pendingRetry:
                 ProgressView()
                     .controlSize(.mini)
+                    .accessibilityLabel("Pending scrobble retry")
             case .failed:
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(.red)
+                    .accessibilityLabel("Scrobble failed")
             }
         }
     }
@@ -131,13 +141,15 @@ struct MusicDashboardView: View {
             Spacer()
 
             Button {
-                // shuffle toggle
+                // shuffle toggle not yet implemented
             } label: {
                 Image(systemName: "shuffle")
                     .font(.system(size: 12))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.secondary.opacity(0.5))
+            .disabled(true)
+            .accessibilityLabel("Shuffle (unavailable)")
             .help("Shuffle")
 
             Button {
@@ -147,6 +159,7 @@ struct MusicDashboardView: View {
                     .font(.system(size: 15))
             }
             .buttonStyle(MediaControlGlyphButtonStyle())
+            .accessibilityLabel("Previous Track")
             .help("Previous Track")
 
             Button {
@@ -160,6 +173,7 @@ struct MusicDashboardView: View {
                     .shadow(color: Color.accentColor.opacity(0.35), radius: 6, y: 2)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(scrobbleCoordinator.playbackState.isPlaying ? "Pause" : "Play")
             .help(scrobbleCoordinator.playbackState.isPlaying ? "Pause" : "Play")
 
             Button {
@@ -169,16 +183,19 @@ struct MusicDashboardView: View {
                     .font(.system(size: 15))
             }
             .buttonStyle(MediaControlGlyphButtonStyle())
+            .accessibilityLabel("Next Track")
             .help("Next Track")
 
             Button {
-                // repeat toggle
+                // repeat toggle not yet implemented
             } label: {
                 Image(systemName: "repeat")
                     .font(.system(size: 12))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(.secondary.opacity(0.5))
+            .disabled(true)
+            .accessibilityLabel("Repeat (unavailable)")
             .help("Repeat")
 
             Spacer()
@@ -220,6 +237,9 @@ struct MusicDashboardView: View {
                     .monospacedDigit()
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback progress")
+        .accessibilityValue("\(formatDuration(pos)) of \(formatDuration(dur))")
     }
 
     private var providersStatusSection: some View {
@@ -266,24 +286,12 @@ struct MusicDashboardView: View {
             Circle()
                 .fill(enabled && status.isConnected ? Color.green : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
+                .accessibilityLabel(enabled && status.isConnected ? "Connected" : (enabled ? "Not connected" : "Disabled"))
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
-        .glassEffect(
-            enabled && status.isConnected
-                ? .regular.tint(Color.accentColor.opacity(0.18))
-                : .clear,
-            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(
-                    (enabled && status.isConnected)
-                        ? Color.accentColor.opacity(0.45)
-                        : Color.white.opacity(colorScheme == .dark ? 0.12 : 0.40),
-                    lineWidth: 0.75
-                )
-        }
+        .liquidGlassCard(cornerRadius: 11, isActive: enabled && status.isConnected)
+        .accessibilityElement(children: .combine)
     }
 
     private var recentScrobblesSection: some View {
@@ -325,12 +333,14 @@ struct MusicDashboardView: View {
                                     Image(systemName: lfm.success ? "waveform" : "waveform.badge.exclamationmark")
                                         .font(.system(size: 9))
                                         .foregroundStyle(lfm.success ? .green : .red)
+                                        .accessibilityLabel(lfm.success ? "Last.fm: Scrobbled" : "Last.fm: Failed")
                                         .help(lfm.success ? "Last.fm: Scrobbled" : "Last.fm failed: \(lfm.message ?? "")")
                                 }
                                 if let lb = item.listenBrainzResult {
-                                    Image(systemName: lb.success ? "headphones" : "headphones.circle.fill")
+                                    Image(systemName: lb.success ? "headphones" : "exclamationmark.triangle.fill")
                                         .font(.system(size: 9))
                                         .foregroundStyle(lb.success ? .green : .red)
+                                        .accessibilityLabel(lb.success ? "ListenBrainz: Scrobbled" : "ListenBrainz: Failed")
                                         .help(lb.success ? "ListenBrainz: Scrobbled" : "ListenBrainz failed: \(lb.message ?? "")")
                                 }
                             }

@@ -50,6 +50,7 @@ private actor SpeechWhisperEngine: SpeechEngineProtocol {
     private var whisperKit: WhisperKit?
     private var loadedModelPath: String?
     private var activeLoadTask: Task<Void, Error>?
+    private var activeLoadTaskID: UUID?
     private var generation: UInt64 = 0
 
     func downloadModel(
@@ -107,6 +108,7 @@ private actor SpeechWhisperEngine: SpeechEngineProtocol {
             return loaded
         }
 
+        let loadID = UUID()
         let task = Task<Void, Error> {
             let config = WhisperKitConfig(
                 model: context.spec.id,
@@ -130,16 +132,23 @@ private actor SpeechWhisperEngine: SpeechEngineProtocol {
         }
 
         activeLoadTask = task
+        activeLoadTaskID = loadID
         do {
             try await task.value
-            activeLoadTask = nil
+            if activeLoadTaskID == loadID {
+                activeLoadTask = nil
+                activeLoadTaskID = nil
+            }
             guard generation == requestGeneration, !Task.isCancelled,
                   let loaded = whisperKit, loadedModelPath == folderPath else {
                 throw CancellationError()
             }
             return loaded
         } catch {
-            activeLoadTask = nil
+            if activeLoadTaskID == loadID {
+                activeLoadTask = nil
+                activeLoadTaskID = nil
+            }
             throw error
         }
     }
@@ -175,16 +184,19 @@ private actor SpeechWhisperEngine: SpeechEngineProtocol {
 
     func unload() async {
         generation &+= 1
-        if let activeLoadTask {
-            activeLoadTask.cancel()
-            self.activeLoadTask = nil
-            _ = try? await activeLoadTask.value
-        }
-        if let whisperKit {
-            await whisperKit.unloadModels()
-        }
+        let taskToCancel = activeLoadTask
+        activeLoadTask = nil
+        activeLoadTaskID = nil
+        taskToCancel?.cancel()
+
+        let existing = whisperKit
         whisperKit = nil
         loadedModelPath = nil
+
+        _ = try? await taskToCancel?.value
+        if let existing {
+            await existing.unloadModels()
+        }
     }
 }
 
@@ -248,6 +260,32 @@ final class SpeechModelManager: ObservableObject {
             modelState = .notDownloaded
             if runtimeLoadState != .unloaded {
                 runtimeLoadState = .unloaded
+            }
+        }
+    }
+
+    func refreshModelStateFromDiskAsync() {
+        guard !modelState.isBusy else { return }
+        let storageDir = storageDirectoryURL
+        let gen = downloadGeneration
+        Task { [weak self] in
+            let diskInfo = await Task.detached(priority: .utility) { () -> (URL, Int64)? in
+                guard let folder = SpeechModelManager.locateModelFolder(in: storageDir) else {
+                    return nil
+                }
+                let size = SpeechModelManager.directorySize(at: storageDir)
+                return (folder, size)
+            }.value
+
+            guard let self, self.downloadGeneration == gen, !self.modelState.isBusy else { return }
+            if let (folder, size) = diskInfo {
+                self.modelState = .ready(sizeOnDiskBytes: size)
+                Self.logger.info("Found Whisper Large v3 Turbo on disk at \(folder.path(percentEncoded: false))")
+            } else {
+                self.modelState = .notDownloaded
+                if self.runtimeLoadState != .unloaded {
+                    self.runtimeLoadState = .unloaded
+                }
             }
         }
     }
@@ -353,13 +391,16 @@ final class SpeechModelManager: ObservableObject {
         let previousTask = pendingLifecycleTask
         let engine = self.engine
         let gen = lifecycleGeneration
+        let storageDir = self.storageDirectoryURL
         pendingLifecycleTask = Task { [weak self] in
             _ = await previousTask?.value
             await engine.unload()
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: storageDir)
+            }.value
             await MainActor.run {
                 guard let self else { return }
                 guard self.lifecycleGeneration == gen else { return }
-                self.cleanupStorageDirectory()
                 self.runtimeLoadState = .unloaded
                 self.modelState = .notDownloaded
                 Self.logger.info("Deleted Whisper Large v3 Turbo model from disk")
@@ -428,8 +469,8 @@ final class SpeechModelManager: ObservableObject {
         let previousTask = pendingLifecycleTask
         let engine = self.engine
         let task = Task<Void, Never> { [weak self] in
-            await engine.unload()
             _ = await previousTask?.value
+            await engine.unload()
             await MainActor.run {
                 guard let self, self.lifecycleGeneration == gen else { return }
                 if self.pendingLifecycleTask != nil {
@@ -475,8 +516,9 @@ final class SpeechModelManager: ObservableObject {
             prewarm: false
         )
 
-        do {
-            let text = try await engine.transcribeEnglish(
+        let engine = self.engine
+        let transcriptionTask = Task<String, Error> { [weak self] in
+            try await engine.transcribeEnglish(
                 samples: samples,
                 context: context,
                 onModelLoaded: { [weak self] in
@@ -488,6 +530,23 @@ final class SpeechModelManager: ObservableObject {
                     }
                 }
             )
+        }
+
+        let lifecycleBarrier = Task<Void, Never> { [weak self] in
+            _ = try? await transcriptionTask.value
+            await MainActor.run {
+                guard let self, self.lifecycleGeneration == gen else { return }
+                self.pendingLifecycleTask = nil
+            }
+        }
+        pendingLifecycleTask = lifecycleBarrier
+
+        do {
+            let text = try await withTaskCancellationHandler {
+                try await transcriptionTask.value
+            } onCancel: {
+                transcriptionTask.cancel()
+            }
             if lifecycleGeneration == gen {
                 runtimeLoadState = .loaded
             }

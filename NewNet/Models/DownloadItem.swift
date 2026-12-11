@@ -93,19 +93,19 @@ struct DownloadSegment: Codable, Identifiable, Hashable {
     var upperBound: Int64
     var receivedBytes: Int64
 
-    var id: Int { index }
+    nonisolated var id: Int { index }
 
-    var expectedBytes: Int64 {
+    nonisolated var expectedBytes: Int64 {
         guard upperBound >= lowerBound else { return 0 }
         return upperBound - lowerBound + 1
     }
 
-    var isComplete: Bool {
+    nonisolated var isComplete: Bool {
         guard expectedBytes > 0 else { return false }
         return receivedBytes >= expectedBytes
     }
 
-    var resumeOffset: Int64 {
+    nonisolated var resumeOffset: Int64 {
         lowerBound + receivedBytes
     }
 }

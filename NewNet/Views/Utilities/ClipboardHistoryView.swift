@@ -56,6 +56,8 @@ struct ClipboardHistoryView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                        .help("Clear search")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -99,6 +101,8 @@ struct ClipboardHistoryView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(kind.title)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
                 Spacer()
             }
@@ -108,7 +112,7 @@ struct ClipboardHistoryView: View {
     // MARK: - Items List
 
     private var itemsListView: some View {
-        VStack(spacing: 6) {
+        LazyVStack(spacing: 6) {
             ForEach(clipboardService.filteredItems) { item in
                 clipboardRow(item: item)
             }
@@ -118,12 +122,8 @@ struct ClipboardHistoryView: View {
     private func clipboardRow(item: ClipboardItem) -> some View {
         HStack(alignment: .top, spacing: 10) {
             // Icon or thumbnail
-            if item.kind == .image, let data = item.imageThumbnailData, let nsImg = NSImage(data: data) {
-                Image(nsImage: nsImg)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 38, height: 38)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            if item.kind == .image, let data = item.imageThumbnailData {
+                ClipboardThumbnailView(itemID: item.id, data: data)
             } else {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -184,6 +184,7 @@ struct ClipboardHistoryView: View {
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
+                .accessibilityLabel(item.isPinned ? "Unpin item" : "Pin item to top")
                 .help(item.isPinned ? "Unpin item" : "Pin item to top")
 
                 // Copy button
@@ -204,6 +205,7 @@ struct ClipboardHistoryView: View {
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
+                .accessibilityLabel(copiedItemID == item.id ? "Copied" : "Copy to clipboard")
                 .help("Copy to clipboard")
 
                 // Delete button
@@ -218,6 +220,7 @@ struct ClipboardHistoryView: View {
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
+                .accessibilityLabel("Delete from history")
                 .help("Delete from history")
             }
         }
@@ -270,5 +273,45 @@ struct ClipboardHistoryView: View {
         if hours < 24 { return "\(hours)h ago" }
         let days = hours / 24
         return "\(days)d ago"
+    }
+}
+
+private struct ClipboardThumbnailView: View {
+    private static let cache: NSCache<NSUUID, NSImage> = {
+        let cache = NSCache<NSUUID, NSImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+
+    let itemID: UUID
+    let data: Data
+
+    private var cachedImage: NSImage? {
+        let key = itemID as NSUUID
+        if let existing = Self.cache.object(forKey: key) {
+            return existing
+        }
+        guard let decoded = NSImage(data: data) else { return nil }
+        Self.cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+
+    var body: some View {
+        if let nsImg = cachedImage {
+            Image(nsImage: nsImg)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 38, height: 38)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.green.opacity(0.15))
+                    .frame(width: 32, height: 32)
+                Image(systemName: "photo")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.green)
+            }
+        }
     }
 }

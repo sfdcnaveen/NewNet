@@ -129,6 +129,7 @@ struct NetworkDashboardView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .liquidGlassControl(cornerRadius: DesignTokens.Radius.small)
+                            .accessibilityElement(children: .combine)
                         }
                     }
                 }
@@ -180,6 +181,7 @@ struct NetworkDashboardView: View {
         .padding(.vertical, 8)
         .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, tint: tint.opacity(0.12))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func formatted(_ value: Double, decimals: Int) -> String {
@@ -200,6 +202,12 @@ struct NetworkDashboardView: View {
 }
 
 private struct ProcessIconView: View {
+    private static let cache: NSCache<NSNumber, NSImage> = {
+        let cache = NSCache<NSNumber, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     let processID: pid_t
 
     var body: some View {
@@ -215,10 +223,23 @@ private struct ProcessIconView: View {
             }
         }
         .frame(width: 18, height: 18)
-        .accessibilityLabel("Icon for process")
+        .accessibilityHidden(true)
     }
 
     private var processIcon: NSImage? {
+        let key = NSNumber(value: processID)
+        if let cached = Self.cache.object(forKey: key) {
+            return cached
+        }
+
+        let resolved = resolveProcessIcon()
+        if let resolved {
+            Self.cache.setObject(resolved, forKey: key)
+        }
+        return resolved
+    }
+
+    private func resolveProcessIcon() -> NSImage? {
         guard let application = NSRunningApplication(processIdentifier: processID) else {
             return nil
         }
@@ -252,23 +273,48 @@ private struct NetworkHistoryGraph: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        GeometryReader { proxy in
-            let maximum = max(samples.flatMap { [$0.downloadBytesPerSecond, $0.uploadBytesPerSecond] }.max() ?? 1, 1)
-            Canvas { context, size in
-                drawLine(context: &context, size: size, values: samples.map(\.downloadBytesPerSecond), maximum: maximum, color: DesignTokens.Colors.adaptiveAccent(for: colorScheme))
-                drawLine(context: &context, size: size, values: samples.map(\.uploadBytesPerSecond), maximum: maximum, color: .green)
+        Canvas { context, size in
+            guard samples.count > 1 else { return }
+
+            var maximum: Double = 1
+            for sample in samples {
+                maximum = max(maximum, sample.downloadBytesPerSecond, sample.uploadBytesPerSecond)
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+
+            drawLine(
+                context: &context,
+                size: size,
+                maximum: maximum,
+                color: DesignTokens.Colors.adaptiveAccent(for: colorScheme),
+                value: \.downloadBytesPerSecond
+            )
+            drawLine(
+                context: &context,
+                size: size,
+                maximum: maximum,
+                color: .green,
+                value: \.uploadBytesPerSecond
+            )
         }
     }
 
-    private func drawLine(context: inout GraphicsContext, size: CGSize, values: [Double], maximum: Double, color: Color) {
-        guard values.count > 1 else { return }
+    private func drawLine(
+        context: inout GraphicsContext,
+        size: CGSize,
+        maximum: Double,
+        color: Color,
+        value: KeyPath<NetworkHistorySample, Double>
+    ) {
         var path = Path()
-        for (index, value) in values.enumerated() {
-            let x = CGFloat(index) / CGFloat(values.count - 1) * size.width
-            let y = size.height - CGFloat(value / maximum) * size.height
-            if index == 0 { path.move(to: CGPoint(x: x, y: y)) } else { path.addLine(to: CGPoint(x: x, y: y)) }
+        let denominator = CGFloat(samples.count - 1)
+        for index in samples.indices {
+            let x = CGFloat(index) / denominator * size.width
+            let y = size.height - CGFloat(samples[index][keyPath: value] / maximum) * size.height
+            if index == samples.startIndex {
+                path.move(to: CGPoint(x: x, y: y))
+            } else {
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
         }
         context.stroke(path, with: .color(color), lineWidth: 1.5)
     }

@@ -94,17 +94,21 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
     static let targetSampleRate: Double = 16_000
 
     @Published private(set) var isRecording: Bool = false
-    @Published private(set) var audioLevel: Float = 0
     @Published private(set) var authorizationStatus: MicrophoneAuthorizationStatus = .notDetermined
 
+    var audioLevel: Float {
+        audioLevelSubject.value
+    }
+
     var audioLevelPublisher: AnyPublisher<Float, Never> {
-        $audioLevel.eraseToAnyPublisher()
+        audioLevelSubject.eraseToAnyPublisher()
     }
 
     var objectWillChangePublisher: AnyPublisher<Void, Never> {
         objectWillChange.eraseToAnyPublisher()
     }
 
+    private let audioLevelSubject = CurrentValueSubject<Float, Never>(0)
     private var audioEngine: AVAudioEngine?
     private let captureBuffer = AudioCaptureBuffer()
 
@@ -177,13 +181,13 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
         }
 
         captureBuffer.clear()
-        audioLevel = 0
+        audioLevelSubject.send(0)
 
         let bufferStorage = captureBuffer
         let levelCallback: @Sendable (Float) -> Void = { [weak self] normalizedLevel in
             Task { @MainActor [weak self] in
                 guard let self, self.isRecording else { return }
-                self.audioLevel = normalizedLevel
+                self.audioLevelSubject.send(normalizedLevel)
             }
         }
 
@@ -232,7 +236,7 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
         audioEngine = nil
 
         isRecording = false
-        audioLevel = 0
+        audioLevelSubject.send(0)
 
         if drainSamples {
             return captureBuffer.drainAll()

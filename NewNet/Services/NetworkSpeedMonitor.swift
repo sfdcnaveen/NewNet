@@ -44,14 +44,12 @@ final class NetworkSpeedMonitor: ObservableObject {
         start()
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            timer?.cancel()
-            processTimer?.cancel()
-            #if canImport(AppKit)
-            if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
-            #endif
-        }
+    isolated deinit {
+        timer?.cancel()
+        processTimer?.cancel()
+        #if canImport(AppKit)
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        #endif
     }
 
     private func start() {
@@ -102,32 +100,31 @@ final class NetworkSpeedMonitor: ObservableObject {
         let timer = DispatchSource.makeTimerSource(queue: processQueue)
         timer.schedule(deadline: .now(), repeating: .seconds(2), leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in
-            self?.triggerProcessSample()
+            Self.triggerProcessSample(on: self)
         }
         processTimer = timer
         timer.resume()
 
         if lastProcessCounters.isEmpty {
             processQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.triggerProcessSample()
+                Self.triggerProcessSample(on: self)
             }
         }
     }
 
-    nonisolated private func triggerProcessSample() {
-        processQueue.async { [weak self] in
-            guard let samples = Self.readProcessSamples() else {
-                Task { @MainActor in
-                    guard let self, self.processMonitoringEnabled else { return }
-                    self.isProcessMonitoringAvailable = false
-                    self.processMonitoringMessage = "macOS did not expose per-process network flows."
-                }
-                return
+    nonisolated private static func triggerProcessSample(on monitor: NetworkSpeedMonitor?) {
+        guard monitor != nil else { return }
+        guard let samples = readProcessSamples() else {
+            Task { @MainActor [weak monitor] in
+                guard let monitor, monitor.processMonitoringEnabled else { return }
+                monitor.isProcessMonitoringAvailable = false
+                monitor.processMonitoringMessage = "macOS did not expose per-process network flows."
             }
+            return
+        }
 
-            Task { @MainActor in
-                self?.applyProcessSamples(samples)
-            }
+        Task { @MainActor [weak monitor] in
+            monitor?.applyProcessSamples(samples)
         }
     }
 
