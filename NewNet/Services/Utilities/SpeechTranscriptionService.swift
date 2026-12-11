@@ -20,7 +20,16 @@ final class SpeechTranscriptionService: ObservableObject {
 
     @Published private(set) var phase: SpeechTranscriptionPhase = .idle
     @Published private(set) var lastTranscript: String = ""
-    @Published private(set) var audioLevel: Float = 0
+
+    private let audioLevelSubject = CurrentValueSubject<Float, Never>(0)
+
+    var audioLevel: Float {
+        audioLevelSubject.value
+    }
+
+    var audioLevelPublisher: AnyPublisher<Float, Never> {
+        audioLevelSubject.eraseToAnyPublisher()
+    }
 
     let settings: AppSettings
     let modelManager: SpeechModelManager
@@ -31,6 +40,7 @@ final class SpeechTranscriptionService: ObservableObject {
     private static let minimumRecordingSampleCount = 4_000 // ~0.25s at 16 kHz
 
     private let onFirstModelReadyNotification: @MainActor () -> Void
+    private var startRecordingTask: Task<Void, Never>?
     private var activeTranscriptionTask: Task<Void, Never>?
     private var errorResetTask: Task<Void, Never>?
     private var isStartingRecording = false
@@ -135,16 +145,11 @@ final class SpeechTranscriptionService: ObservableObject {
         audioRecorder.audioLevelPublisher
             .receive(on: DispatchQueue.main)
             .sink { [weak self] level in
-                guard let self else { return }
-                self.audioLevel = level
+                self?.audioLevelSubject.send(level)
             }
             .store(in: &cancellables)
 
         modelManager.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        audioRecorder.objectWillChangePublisher
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
@@ -223,13 +228,15 @@ final class SpeechTranscriptionService: ObservableObject {
 
     func cancelTranscription() {
         isStartingRecording = false
+        startRecordingTask?.cancel()
+        startRecordingTask = nil
         activeTranscriptionTask?.cancel()
         activeTranscriptionTask = nil
 
         if audioRecorder.isRecording {
             audioRecorder.cancelRecording()
         }
-        audioLevel = 0
+        audioLevelSubject.send(0)
         phase = .idle
 
         if !isEnabled || !settings.speechKeepModelReady {
@@ -257,12 +264,16 @@ final class SpeechTranscriptionService: ObservableObject {
         modelManager.clearFailureStateIfNeeded()
         isStartingRecording = true
 
-        Task { @MainActor [weak self] in
+        startRecordingTask?.cancel()
+        startRecordingTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.isStartingRecording = false }
+            defer {
+                self.isStartingRecording = false
+                self.startRecordingTask = nil
+            }
 
             let micGranted = await self.audioRecorder.requestMicrophonePermission()
-            guard self.isEnabled else { return }
+            guard !Task.isCancelled, self.isEnabled else { return }
             guard micGranted else {
                 let message = AudioRecorderError.microphonePermissionDenied.localizedDescription
                 self.setErrorPhase(message)

@@ -69,9 +69,22 @@ struct ClipboardItem: Identifiable, Codable, Equatable {
 final class ClipboardHistoryService: ObservableObject {
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "NewNet", category: "ClipboardHistory")
 
-    @Published private(set) var items: [ClipboardItem] = []
-    @Published var searchQuery: String = ""
-    @Published var selectedFilter: ClipboardItemKind = .all
+    @Published private(set) var items: [ClipboardItem] = [] {
+        didSet {
+            recomputeFilteredItems()
+        }
+    }
+    @Published private(set) var filteredItems: [ClipboardItem] = []
+    @Published var searchQuery: String = "" {
+        didSet {
+            recomputeFilteredItems()
+        }
+    }
+    @Published var selectedFilter: ClipboardItemKind = .all {
+        didSet {
+            recomputeFilteredItems()
+        }
+    }
     @Published var isEnabled: Bool = true {
         didSet {
             if isEnabled {
@@ -135,6 +148,7 @@ final class ClipboardHistoryService: ObservableObject {
         self.backupStorageURL = resolvedURL.deletingPathExtension().appendingPathExtension("json.bak")
 
         loadHistory()
+        recomputeFilteredItems()
         if startMonitoringImmediately && !isTesting {
             startMonitoring()
         }
@@ -148,15 +162,16 @@ final class ClipboardHistoryService: ObservableObject {
 
     // MARK: - Filtered Items
 
-    var filteredItems: [ClipboardItem] {
+    private func recomputeFilteredItems() {
         var result = items
 
         if selectedFilter != .all {
             result = result.filter { $0.kind == selectedFilter }
         }
 
-        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let query = searchQuery.lowercased()
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedQuery.isEmpty {
+            let query = trimmedQuery.lowercased()
             result = result.filter { item in
                 item.text.lowercased().contains(query) ||
                 (item.filePaths?.contains { $0.lowercased().contains(query) } ?? false)
@@ -164,7 +179,7 @@ final class ClipboardHistoryService: ObservableObject {
         }
 
         // Pinned items first, then descending by createdAt
-        return result.sorted {
+        filteredItems = result.sorted {
             if $0.isPinned != $1.isPinned {
                 return $0.isPinned && !$1.isPinned
             }

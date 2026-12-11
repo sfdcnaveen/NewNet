@@ -7,14 +7,17 @@ struct DropdownPanel: View {
     @ObservedObject var menuBarViewModel: MenuBarViewModel
     @ObservedObject var downloadManagerViewModel: DownloadManagerViewModel
     @ObservedObject var settings: AppSettings
-    @ObservedObject var updateManager: UpdateManager
-    @ObservedObject var networkMonitor: NetworkSpeedMonitor
-    @ObservedObject var speedTestService: SpeedTestService
-    @ObservedObject var scrobbleCoordinator: ScrobbleCoordinator
-    @ObservedObject var utilitiesCoordinator: UtilitiesCoordinator
+    let updateManager: UpdateManager
+    let networkMonitor: NetworkSpeedMonitor
+    let speedTestService: SpeedTestService
+    let scrobbleCoordinator: ScrobbleCoordinator
+    let utilitiesCoordinator: UtilitiesCoordinator
     var onSettingsTapped: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var isDropTarget = false
     @State private var shouldShowYTDLPPrompt = false
     @State private var selectedTab: NewNetTab = .network
@@ -56,7 +59,7 @@ struct DropdownPanel: View {
         }
         .onChange(of: settings.visibleTabs) { _, newVisible in
             if !newVisible.contains(selectedTab) {
-                withAnimation(DesignTokens.Animation.transition) {
+                withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                     selectedTab = newVisible.first ?? .network
                 }
             }
@@ -69,7 +72,7 @@ struct DropdownPanel: View {
         } message: {
             Text("NewNet uses the open-source yt-dlp command-line tool to download media from supported platforms. It is stored in your user Application Support folder.")
         }
-        .animation(DesignTokens.Animation.transition, value: isDropTarget)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.transition, value: isDropTarget)
     }
 
     private var mainPanel: some View {
@@ -77,9 +80,7 @@ struct DropdownPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 headerBar
 
-                if let update = updateManager.availableUpdate, !updateManager.isUpdateNotificationSuppressed {
-                    updateBanner(item: update)
-                }
+                UpdateBannerSection(updateManager: updateManager)
 
                 if selectedTab == .ytdlp, downloadManagerViewModel.isInstallingYTDLP {
                     HStack(spacing: 10) {
@@ -148,36 +149,19 @@ struct DropdownPanel: View {
                     }
                 }
                 .padding(3)
-                .glassEffect(.clear, in: Capsule(style: .continuous))
-                .overlay {
-                    Capsule(style: .continuous)
-                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.15 : 0.40), lineWidth: 0.75)
-                }
+                .liquidGlassPill()
             }
 
             Spacer()
 
             // Right section: Keep Awake, Theme toggle, Settings, and Quit buttons
             HStack(spacing: 5) {
-                let isAwake = utilitiesCoordinator.keepAwake.isActive
-                Button {
-                    withAnimation(DesignTokens.Animation.hover) {
-                        utilitiesCoordinator.keepAwake.toggle()
-                    }
-                } label: {
-                    Image(systemName: isAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isAwake ? Color.orange : Color.secondary)
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(LiquidGlassButtonStyle(tint: isAwake ? .orange : nil, isCircular: true))
-                .help(isAwake ? "Keep Awake is active (\(utilitiesCoordinator.keepAwake.remainingTimeFormatted))" : "Keep Awake")
-                .accessibilityLabel("Toggle Keep Awake")
+                KeepAwakeHeaderButton(keepAwake: utilitiesCoordinator.keepAwake)
 
                 let isDark = settings.appTheme == .dark || (settings.appTheme == .system && colorScheme == .dark)
 
                 Button {
-                    withAnimation(DesignTokens.Animation.transition) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                         settings.appTheme = isDark ? .light : .dark
                     }
                 } label: {
@@ -189,6 +173,7 @@ struct DropdownPanel: View {
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
                 .help(isDark ? "Switch to Light Mode" : "Switch to Dark Mode")
                 .accessibilityLabel("Toggle Appearance")
+                .accessibilityValue(isDark ? "Dark" : "Light")
 
                 Button {
                     onSettingsTapped?()
@@ -221,7 +206,7 @@ struct DropdownPanel: View {
     private func tabButton(tab: NewNetTab) -> some View {
         let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
         return Button {
-            withAnimation(DesignTokens.Animation.tabMorph) {
+            withAnimation(reduceMotion ? nil : DesignTokens.Animation.tabMorph) {
                 selectedTab = tab
             }
         } label: {
@@ -247,38 +232,6 @@ struct DropdownPanel: View {
         .help(tab.title)
         .accessibilityLabel(tab.title)
         .accessibilityAddTraits(selectedTab == tab ? .isSelected : [])
-    }
-
-    private func updateBanner(item: SUAppcastItem) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "arrow.down.app.fill")
-                .font(.system(size: 20))
-                .foregroundStyle(Color.accentColor)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Update Available")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("Version \(item.displayVersionString) is ready to install")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            if updateManager.isDownloadingUpdate {
-                ProgressView(value: updateManager.updateDownloadProgress)
-                    .progressViewStyle(.circular)
-                    .controlSize(.small)
-            } else {
-                Button("Install") {
-                    updateManager.installUpdate()
-                }
-                .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, tint: Color.accentColor)
     }
 
     private func panelCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -411,7 +364,7 @@ struct DropdownPanel: View {
                     .buttonStyle(.plain)
                     .disabled(!hasValidURL || downloadManagerViewModel.isInspectingURL)
                     .padding(.trailing, 6)
-                    .animation(DesignTokens.Animation.hover, value: hasValidURL)
+                    .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: hasValidURL)
                     .accessibilityLabel("Add download")
                 }
                 .onSubmit {
@@ -459,6 +412,8 @@ struct DropdownPanel: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 2)
+                        .accessibilityLabel("Dismiss error")
+                        .help("Dismiss")
                     }
 
                     if validationMessage.contains("Settings") || validationMessage.contains("Full Disk Access") {
@@ -502,7 +457,7 @@ struct DropdownPanel: View {
             }
         }
         .padding(.vertical, 8)
-        .animation(DesignTokens.Animation.transition, value: downloadManagerViewModel.isInspectingURL)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.transition, value: downloadManagerViewModel.isInspectingURL)
     }
 
     private var downloadsSection: some View {
@@ -690,6 +645,8 @@ private struct MediaFormatSelectionScreen: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 2)
+                        .accessibilityLabel("Dismiss error")
+                        .help("Dismiss")
                     }
 
                     if validationMessage.contains("Settings") || validationMessage.contains("Full Disk Access") {
@@ -765,6 +722,8 @@ private struct MediaFormatSelectionScreen: View {
                     .liquidGlassControl()
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Back")
+            .help("Back")
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("Choose Format")
@@ -921,17 +880,19 @@ private struct GIFClipEditor: View {
 
             HStack(spacing: 6) {
                 ForEach(presets, id: \.self) { preset in
+                    let selected = isPresetSelected(preset)
                     Button("\(Int(preset)) sec") {
                         onPreset(preset)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(isPresetSelected(preset) ? Color.white : Color.secondary)
+                    .foregroundStyle(selected ? Color.white : Color.secondary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(isPresetSelected(preset) ? Color.accentColor : Color.primary.opacity(0.06))
+                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.06))
                     )
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
                 Spacer()
             }
@@ -985,6 +946,7 @@ private struct AudioClipEditor: View {
     let onPreset: @MainActor @Sendable (TimeInterval, TimeInterval) -> Void
     let onFormatChange: @MainActor @Sendable (AudioOutputFormat) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1019,7 +981,7 @@ private struct AudioClipEditor: View {
                 Toggle("", isOn: Binding(
                     get: { pendingSelection.isAudioTrimEnabled },
                     set: { _ in
-                        withAnimation(DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                             onToggleTrim()
                         }
                     }
@@ -1027,6 +989,7 @@ private struct AudioClipEditor: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .accessibilityLabel("Audio Cutter")
             }
 
             // Expanded Cutter controls
@@ -1095,6 +1058,7 @@ private struct AudioClipEditor: View {
                                 .foregroundStyle(pendingSelection.audioFormat == format ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : Color.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityAddTraits(pendingSelection.audioFormat == format ? .isSelected : [])
                         }
 
                         Spacer()
@@ -1177,13 +1141,14 @@ private struct DownloadPreferenceControl: View {
     @Binding var selection: DownloadContentPreference
     let options: [DownloadContentPreference]
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var prefNamespace
 
     var body: some View {
         HStack(spacing: 4) {
             ForEach(options) { option in
                 Button {
-                    withAnimation(DesignTokens.Animation.tabMorph) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.tabMorph) {
                         selection = option
                     }
                 } label: {
@@ -1220,14 +1185,11 @@ private struct DownloadPreferenceControl: View {
                     .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selection == option ? .isSelected : [])
             }
         }
         .padding(3)
-        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.15 : 0.45), lineWidth: 0.75)
-        }
+        .liquidGlassControl(cornerRadius: 11)
     }
 }
 
@@ -1236,6 +1198,7 @@ private struct MediaFormatOptionRow: View {
     let isSelected: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     var body: some View {
@@ -1272,15 +1235,17 @@ private struct MediaFormatOptionRow: View {
             .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, isHovered: isHovering, isActive: isSelected)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { isHovering = $0 }
-        .animation(DesignTokens.Animation.hover, value: isHovering)
-        .animation(DesignTokens.Animation.transition, value: isSelected)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.transition, value: isSelected)
     }
 }
 
 private struct LoadingGlyph: View {
     @State private var isAnimating = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 3) {
@@ -1291,6 +1256,10 @@ private struct LoadingGlyph: View {
             }
         }
         .onAppear {
+            guard !reduceMotion else {
+                isAnimating = false
+                return
+            }
             withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
                 isAnimating = true
             }
@@ -1321,6 +1290,7 @@ private struct FlowLayout<Content: View>: View {
 private struct AddButtonStyle: ButtonStyle {
     @State private var isHovering = false
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -1336,8 +1306,72 @@ private struct AddButtonStyle: ButtonStyle {
             .onHover { hovering in
                 isHovering = hovering
             }
-            .animation(DesignTokens.Animation.hover, value: isHovering)
-            .animation(DesignTokens.Animation.hover, value: configuration.isPressed)
-            .animation(DesignTokens.Animation.hover, value: isEnabled)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isEnabled)
+    }
+}
+
+private struct KeepAwakeHeaderButton: View {
+    @ObservedObject var keepAwake: KeepAwakeService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let isAwake = keepAwake.isActive
+        Button {
+            withAnimation(reduceMotion ? nil : DesignTokens.Animation.hover) {
+                keepAwake.toggle()
+            }
+        } label: {
+            Image(systemName: isAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isAwake ? Color.orange : Color.secondary)
+                .frame(width: 24, height: 24)
+        }
+        .buttonStyle(LiquidGlassButtonStyle(tint: isAwake ? .orange : nil, isCircular: true))
+        .help(isAwake ? "Keep Awake is active (\(keepAwake.remainingTimeFormatted))" : "Keep Awake")
+        .accessibilityLabel("Toggle Keep Awake")
+        .accessibilityValue(isAwake ? "On, \(keepAwake.remainingTimeFormatted)" : "Off")
+    }
+}
+
+private struct UpdateBannerSection: View {
+    @ObservedObject var updateManager: UpdateManager
+
+    var body: some View {
+        if let update = updateManager.availableUpdate, !updateManager.isUpdateNotificationSuppressed {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.app.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Update Available")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Version \(update.displayVersionString) is ready to install")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if updateManager.isDownloadingUpdate {
+                    ProgressView(value: updateManager.updateDownloadProgress)
+                        .progressViewStyle(.circular)
+                        .controlSize(.small)
+                        .accessibilityLabel("Downloading update")
+                        .accessibilityValue("\(Int((updateManager.updateDownloadProgress * 100).rounded())) percent")
+                } else {
+                    Button("Install") {
+                        updateManager.installUpdate()
+                    }
+                    .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, tint: Color.accentColor)
+        }
     }
 }

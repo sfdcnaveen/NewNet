@@ -63,9 +63,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         button.action = #selector(togglePopover(_:))
         button.sendAction(on: [.leftMouseUp])
 
+        button.setAccessibilityHelp("Click to open NewNet")
+        indicatorView.setAccessibilityElement(false)
         indicatorView.autoresizingMask = [.width, .height]
         button.addSubview(indicatorView)
         updateIndicatorFrame(for: button, width: indicatorView.preferredWidth)
+        updateStatusButtonAccessibility()
     }
 
     private func configurePopover(
@@ -150,12 +153,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 guard let self else { return }
                 self.indicatorView.isKeepAwakeActive = active
                 self.updateIndicatorLayout()
+                self.updateStatusButtonAccessibility()
             }
             .store(in: &cancellables)
 
         Publishers.CombineLatest3(
             utilitiesCoordinator.speechTranscription.$phase,
-            utilitiesCoordinator.speechTranscription.$audioLevel,
+            utilitiesCoordinator.speechTranscription.audioLevelPublisher,
             utilitiesCoordinator.speechTranscription.modelManager.$runtimeLoadState
         )
         .receive(on: DispatchQueue.main)
@@ -169,6 +173,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             self.indicatorView.speechState = resolved.state
             self.statusItem.button?.toolTip = resolved.toolTip
             self.updateIndicatorLayout()
+            self.updateStatusButtonAccessibility()
         }
         .store(in: &cancellables)
     }
@@ -198,6 +203,45 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 return (.inactive, nil)
             }
         }
+    }
+
+    static func accessibleStatusDescription(
+        snapshot: NetworkSpeedSnapshot,
+        speechState: MenuBarSpeechState,
+        isKeepAwakeActive: Bool
+    ) -> String {
+        var components: [String] = ["NewNet"]
+
+        switch speechState {
+        case .inactive:
+            let down = ByteCountFormatter.menuBarSpeedString(for: snapshot.downloadBytesPerSecond)
+            let up = ByteCountFormatter.menuBarSpeedString(for: snapshot.uploadBytesPerSecond)
+            components.append("Download \(down), Upload \(up)")
+        case .loadingModel:
+            components.append("Loading speech model")
+        case .recording:
+            components.append("Speech to text listening")
+        case .transcribing:
+            components.append("Transcribing speech")
+        case .failed:
+            components.append("Speech recognition failed")
+        }
+
+        if isKeepAwakeActive {
+            components.append("Keep Awake active")
+        }
+
+        return components.joined(separator: ", ")
+    }
+
+    private func updateStatusButtonAccessibility() {
+        statusItem.button?.setAccessibilityLabel(
+            Self.accessibleStatusDescription(
+                snapshot: indicatorView.snapshot,
+                speechState: indicatorView.speechState,
+                isKeepAwakeActive: indicatorView.isKeepAwakeActive
+            )
+        )
     }
 
     private func updateIndicatorLayout() {
@@ -243,6 +287,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private func apply(snapshot: NetworkSpeedSnapshot) {
         indicatorView.snapshot = snapshot
         let width = indicatorView.preferredWidth
+        updateStatusButtonAccessibility()
 
         if let button = statusItem.button {
             if popover.isShown {
@@ -337,11 +382,12 @@ private struct MenuBarPanelHost: View {
     let menuBarViewModel: MenuBarViewModel
     let downloadManagerViewModel: DownloadManagerViewModel
     @State private var showingSettings = false
-    @ObservedObject var updateManager: UpdateManager
-    @ObservedObject var networkMonitor: NetworkSpeedMonitor
-    @ObservedObject var speedTestService: SpeedTestService
-    @ObservedObject var scrobbleCoordinator: ScrobbleCoordinator
-    @ObservedObject var utilitiesCoordinator: UtilitiesCoordinator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let updateManager: UpdateManager
+    let networkMonitor: NetworkSpeedMonitor
+    let speedTestService: SpeedTestService
+    let scrobbleCoordinator: ScrobbleCoordinator
+    let utilitiesCoordinator: UtilitiesCoordinator
 
     init(
         menuBarViewModel: MenuBarViewModel,
@@ -369,7 +415,7 @@ private struct MenuBarPanelHost: View {
                 VStack(spacing: 0) {
                     HStack(alignment: .center) {
                         Button {
-                            withAnimation(DesignTokens.Animation.transition) {
+                            withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition) {
                                 showingSettings = false
                             }
                         } label: {
@@ -381,6 +427,8 @@ private struct MenuBarPanelHost: View {
                         }
                         .buttonStyle(LiquidGlassButtonStyle(cornerRadius: 14, isCircular: true))
                         .clipShape(Circle())
+                        .accessibilityLabel("Back")
+                        .help("Back")
                         
                         Text("Settings")
                             .font(.system(size: 15, weight: .semibold))
@@ -405,7 +453,7 @@ private struct MenuBarPanelHost: View {
                     .padding(.top, -12)
                 }
                 .liquidGlassPanel()
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             } else {
                 DropdownPanel(
                     menuBarViewModel: menuBarViewModel,
@@ -417,12 +465,12 @@ private struct MenuBarPanelHost: View {
                     scrobbleCoordinator: scrobbleCoordinator,
                     utilitiesCoordinator: utilitiesCoordinator,
                     onSettingsTapped: {
-                        withAnimation(DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition) {
                             showingSettings = true
                         }
                     }
                 )
-                .transition(.move(edge: .leading).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .leading).combined(with: .opacity))
             }
         }
         .frame(
@@ -431,6 +479,6 @@ private struct MenuBarPanelHost: View {
         )
         .background(Color.clear)
         .preferredColorScheme(settings.appTheme.colorScheme)
-        .animation(DesignTokens.Animation.transition, value: showingSettings)
+        .animation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition, value: showingSettings)
     }
 }

@@ -30,8 +30,11 @@ struct SettingsView: View {
     @State private var isValidatingListenBrainz = false
     @State private var listenBrainzError: String?
     @State private var draggedTab: NewNetTab?
+    @State private var availableCookieSources: [BrowserCookieSource] = []
+    @State private var isSafariCookiesReadable = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Form {
@@ -46,22 +49,26 @@ struct SettingsView: View {
                     Spacer()
 
                     Slider(value: menuBarPanelScaleBinding, in: 0.85...1.25, step: 0.05) {
-                        Text("")
+                        Text("Panel size")
                     } minimumValueLabel: {
                         AnyView(
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .strokeBorder(Color.white, lineWidth: 1.25)
+                                .strokeBorder(Color.secondary, lineWidth: 1.25)
                                 .frame(width: 9, height: 9)
+                                .accessibilityHidden(true)
                         )
                     } maximumValueLabel: {
                         AnyView(
                             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(Color.white)
+                                .fill(Color.secondary)
                                 .frame(width: 13, height: 13)
+                                .accessibilityHidden(true)
                         )
                     }
                     .labelsHidden()
                     .frame(width: 160)
+                    .accessibilityLabel("Panel size")
+                    .accessibilityValue("\(Int((settings.menuBarPanelScale * 100).rounded())) percent")
                 }
 
                 Toggle("Resume downloads after app restart", isOn: autoResumeBinding)
@@ -91,6 +98,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.secondary.opacity(0.8))
                                 .frame(width: 16)
                                 .help("Drag to reorder")
+                                .accessibilityHidden(true)
 
                             Image(systemName: tab.systemImage)
                                 .font(.system(size: 13, weight: .semibold))
@@ -104,7 +112,7 @@ struct SettingsView: View {
 
                             HStack(spacing: 8) {
                                 Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                                         settings.toggleTabVisibility(tab)
                                     }
                                 } label: {
@@ -114,6 +122,7 @@ struct SettingsView: View {
                                         .frame(width: 20, height: 20)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(settings.isTabVisible(tab) ? "Hide \(tab.title) tab" : "Show \(tab.title) tab")
                                 .help(settings.isTabVisible(tab) ? "Hide tab from menu bar" : "Show tab in menu bar")
                                 .disabled(settings.isTabVisible(tab) && settings.visibleTabs.count <= 1)
 
@@ -125,6 +134,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(index == 0)
+                                .accessibilityLabel("Move \(tab.title) up")
                                 .help("Move up")
 
                                 Button {
@@ -135,6 +145,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(index == settings.tabOrder.count - 1)
+                                .accessibilityLabel("Move \(tab.title) down")
                                 .help("Move down")
                             }
                         }
@@ -152,7 +163,7 @@ struct SettingsView: View {
                     HStack {
                         Spacer()
                         Button("Restore Default Order") {
-                            withAnimation {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
                                 settings.restoreDefaultTabOrder()
                             }
                         }
@@ -257,13 +268,15 @@ struct SettingsView: View {
 
                         Spacer()
 
-                        Picker("", selection: $settings.browserCookieSource) {
-                            ForEach(BrowserCookieSource.availableSources) { source in
+                        Picker("Browser Cookies", selection: $settings.browserCookieSource) {
+                            ForEach(resolvedCookieSources) { source in
                                 Text(source.displayName).tag(source)
                             }
                         }
+                        .labelsHidden()
                         .pickerStyle(.menu)
                         .frame(width: 140)
+                        .accessibilityLabel("Browser Cookies")
                     }
 
                     Text("Uses your active browser login to prevent YouTube bot verification and access age-restricted or members-only videos.")
@@ -272,7 +285,7 @@ struct SettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     if settings.browserCookieSource == .safari {
-                        if AppSettings.isSafariCookiesReadable {
+                        if isSafariCookiesReadable {
                             HStack(spacing: 5) {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
@@ -362,6 +375,7 @@ struct SettingsView: View {
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
                                 .disabled(!scrobbleCoordinator.lastFMStatus.isConnected && !settings.isLastFMEnabled)
+                                .accessibilityLabel("Enable Last.fm scrobbling")
                         }
 
                         if scrobbleCoordinator.lastFMStatus.isConnected {
@@ -374,9 +388,11 @@ struct SettingsView: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.primary)
                                 Button("Disconnect") {
-                                    scrobbleCoordinator.disconnectLastFM()
                                     isAuthorizingLastFM = false
                                     lastFMErrorMessage = nil
+                                    Task {
+                                        await scrobbleCoordinator.disconnectLastFM()
+                                    }
                                 }
                                 .buttonStyle(.link)
                                 .font(.system(size: 11))
@@ -469,7 +485,12 @@ struct SettingsView: View {
                                             }
                                             .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
                                             .controlSize(.small)
-                                            .disabled(inputLastFMUsername.isEmpty || inputLastFMSessionKey.isEmpty)
+                                            .disabled(
+                                                inputLastFMUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                    || inputLastFMSessionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                    || inputLastFMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                    || inputLastFMAPISecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            )
                                         }
                                     }
                                     .padding(.top, 4)
@@ -500,6 +521,7 @@ struct SettingsView: View {
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
                                 .disabled(!scrobbleCoordinator.listenBrainzStatus.isConnected && !settings.isListenBrainzEnabled)
+                                .accessibilityLabel("Enable ListenBrainz scrobbling")
                         }
 
                         if scrobbleCoordinator.listenBrainzStatus.isConnected {
@@ -512,7 +534,9 @@ struct SettingsView: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.primary)
                                 Button("Disconnect") {
-                                    scrobbleCoordinator.disconnectListenBrainz()
+                                    Task {
+                                        await scrobbleCoordinator.disconnectListenBrainz()
+                                    }
                                 }
                                 .buttonStyle(.link)
                                 .font(.system(size: 11))
@@ -560,19 +584,42 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .padding(DesignTokens.Spacing.small)
         .task {
-            if let savedKey = scrobbleCoordinator.getSavedLastFMAPIKey() {
+            availableCookieSources = BrowserCookieSource.availableSources
+            isSafariCookiesReadable = await Task.detached(priority: .utility) {
+                AppSettings.isSafariCookiesReadable
+            }.value
+
+            if let savedKey = await scrobbleCoordinator.getSavedLastFMAPIKey() {
                 inputLastFMAPIKey = savedKey
             }
-            if let savedSecret = scrobbleCoordinator.getSavedLastFMAPISecret() {
+            if let savedSecret = await scrobbleCoordinator.getSavedLastFMAPISecret() {
                 inputLastFMAPISecret = savedSecret
             }
             installedYTDLPVersion = await ytDLPService.installedVersion(settings: settings)
+        }
+        .onChange(of: settings.browserCookieSource) { _, newValue in
+            guard newValue == .safari else { return }
+            Task { @MainActor in
+                isSafariCookiesReadable = await Task.detached(priority: .utility) {
+                    AppSettings.isSafariCookiesReadable
+                }.value
+            }
         }
         .alert("Unable to Update Login Item", isPresented: $showLoginError) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(loginErrorMessage ?? "NewNet could not update the login item.")
         }
+    }
+
+    private var resolvedCookieSources: [BrowserCookieSource] {
+        guard !availableCookieSources.isEmpty else {
+            return settings.browserCookieSource == .none ? [.none] : [.none, settings.browserCookieSource]
+        }
+        if availableCookieSources.contains(settings.browserCookieSource) {
+            return availableCookieSources
+        }
+        return availableCookieSources + [settings.browserCookieSource]
     }
 
     private var ytDLPPathBinding: Binding<String> {
@@ -692,14 +739,16 @@ struct SettingsView: View {
         let sessionKey = inputLastFMSessionKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey = inputLastFMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiSecret = inputLastFMAPISecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !username.isEmpty, !sessionKey.isEmpty else { return }
-        scrobbleCoordinator.connectLastFMWithSession(
-            username: username,
-            sessionKey: sessionKey,
-            apiKey: apiKey.isEmpty ? nil : apiKey,
-            apiSecret: apiSecret.isEmpty ? nil : apiSecret
-        )
+        guard !username.isEmpty, !sessionKey.isEmpty, !apiKey.isEmpty, !apiSecret.isEmpty else { return }
         inputLastFMSessionKey = ""
+        Task { @MainActor in
+            await scrobbleCoordinator.connectLastFMWithSession(
+                username: username,
+                sessionKey: sessionKey,
+                apiKey: apiKey,
+                apiSecret: apiSecret
+            )
+        }
     }
 
     private func connectListenBrainz() {

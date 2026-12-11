@@ -12,12 +12,7 @@ extension ByteCountFormatter {
     }
 
     nonisolated static func compactFileSize(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB, .useGB]
-        formatter.countStyle = .file
-        formatter.includesUnit = true
-        formatter.isAdaptive = true
-        return formatter.string(fromByteCount: bytes)
+        bytes.formatted(.byteCount(style: .file, allowedUnits: [.kb, .mb, .gb]))
     }
 
     nonisolated static func compactFileSize(_ bytes: UInt64) -> String {
