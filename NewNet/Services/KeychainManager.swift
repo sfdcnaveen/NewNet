@@ -87,6 +87,7 @@ actor KeychainManager {
             switch saveToDataProtectionKeychain(key: key, value: value) {
             case .succeeded:
                 backendMode = .dataProtectionKeychain
+                _ = deleteFromEncryptedFileVaultIfPresent(key: key)
                 return true
             case .missingEntitlement:
                 backendMode = .encryptedFileVault
@@ -103,16 +104,33 @@ actor KeychainManager {
         migrateLegacyVaultIfNeeded()
 
         switch backendMode {
-        case .unknown, .dataProtectionKeychain:
+        case .unknown:
             switch readFromDataProtectionKeychain(key: key) {
             case .succeeded(let value):
-                backendMode = .dataProtectionKeychain
-                return value
+                // Ad-hoc / unentitled builds can receive errSecItemNotFound (-25300)
+                // on Data Protection Keychain reads instead of errSecMissingEntitlement (-34018).
+                // Keep `.unknown` until Keychain actually returns an item or `save` succeeds,
+                // and always fall through to the encrypted file vault when Keychain has no match.
+                if let value {
+                    backendMode = .dataProtectionKeychain
+                    return value
+                }
+                return getFromEncryptedFileVault(key: key)
             case .missingEntitlement:
                 backendMode = .encryptedFileVault
                 return getFromEncryptedFileVault(key: key)
             case .failed:
-                return nil
+                return getFromEncryptedFileVault(key: key)
+            }
+        case .dataProtectionKeychain:
+            switch readFromDataProtectionKeychain(key: key) {
+            case .succeeded(let value):
+                return value ?? getFromEncryptedFileVault(key: key)
+            case .missingEntitlement:
+                backendMode = .encryptedFileVault
+                return getFromEncryptedFileVault(key: key)
+            case .failed:
+                return getFromEncryptedFileVault(key: key)
             }
         case .encryptedFileVault:
             return getFromEncryptedFileVault(key: key)
@@ -124,14 +142,23 @@ actor KeychainManager {
         migrateLegacyVaultIfNeeded()
 
         switch backendMode {
-        case .unknown, .dataProtectionKeychain:
+        case .unknown:
             switch deleteFromDataProtectionKeychain(key: key) {
             case .succeeded:
-                backendMode = .dataProtectionKeychain
-                return true
+                return deleteFromEncryptedFileVaultIfPresent(key: key)
             case .missingEntitlement:
                 backendMode = .encryptedFileVault
-                return deleteFromEncryptedFileVault(key: key)
+                return deleteFromEncryptedFileVaultIfPresent(key: key)
+            case .failed:
+                return false
+            }
+        case .dataProtectionKeychain:
+            switch deleteFromDataProtectionKeychain(key: key) {
+            case .succeeded:
+                return deleteFromEncryptedFileVaultIfPresent(key: key)
+            case .missingEntitlement:
+                backendMode = .encryptedFileVault
+                return deleteFromEncryptedFileVaultIfPresent(key: key)
             case .failed:
                 return false
             }
@@ -252,6 +279,14 @@ actor KeychainManager {
         var dict = loadEncryptedDictionary()
         dict.removeValue(forKey: key)
         return persistEncryptedDictionary(dict)
+    }
+
+    private func deleteFromEncryptedFileVaultIfPresent(key: String) -> Bool {
+        guard let vaultFileURL,
+              FileManager.default.fileExists(atPath: vaultFileURL.path(percentEncoded: false)) else {
+            return true
+        }
+        return deleteFromEncryptedFileVault(key: key)
     }
 
     private func loadOrCreateRandomMasterKey() -> SymmetricKey? {

@@ -36,6 +36,7 @@ final class SpeechTranscriptionService: ObservableObject {
     let audioRecorder: any AudioRecordingControlling
     let shortcutMonitor: GlobalShortcutMonitor
     let pasteService: PasteInjectionService
+    let playbackController: any PlaybackInterrupting
 
     private static let minimumRecordingSampleCount = 4_000 // ~0.25s at 16 kHz
 
@@ -44,6 +45,7 @@ final class SpeechTranscriptionService: ObservableObject {
     private var activeTranscriptionTask: Task<Void, Never>?
     private var errorResetTask: Task<Void, Never>?
     private var isStartingRecording = false
+    private var interruptedPlaybackSource: InterruptedPlaybackSource = .none
     private var cancellables: Set<AnyCancellable> = []
 
     var isSessionActive: Bool {
@@ -56,6 +58,7 @@ final class SpeechTranscriptionService: ObservableObject {
         audioRecorder: (any AudioRecordingControlling)? = nil,
         shortcutMonitor: GlobalShortcutMonitor? = nil,
         pasteService: PasteInjectionService? = nil,
+        playbackController: (any PlaybackInterrupting)? = nil,
         onFirstModelReadyNotification: (@MainActor () -> Void)? = nil
     ) {
         self.settings = settings
@@ -63,6 +66,11 @@ final class SpeechTranscriptionService: ObservableObject {
         self.audioRecorder = audioRecorder ?? AudioRecorderService()
         self.shortcutMonitor = shortcutMonitor ?? GlobalShortcutMonitor(shortcut: settings.speechTranscriptionShortcut)
         self.pasteService = pasteService ?? PasteInjectionService()
+        self.playbackController = playbackController ?? (
+            RuntimeEnvironment.isRunningTests
+                ? NoOpPlaybackController()
+                : SystemMediaPlaybackController()
+        )
         self.onFirstModelReadyNotification = onFirstModelReadyNotification ?? {
             SpeechTranscriptionService.postFirstModelReadyNotification()
         }
@@ -238,6 +246,7 @@ final class SpeechTranscriptionService: ObservableObject {
         }
         audioLevelSubject.send(0)
         phase = .idle
+        scheduleResumeInterruptedPlayback()
 
         if !isEnabled || !settings.speechKeepModelReady {
             modelManager.unloadFromMemory()
@@ -280,6 +289,15 @@ final class SpeechTranscriptionService: ObservableObject {
                 return
             }
 
+            let pausedPlayback = await self.playbackController.pauseIfPlaying()
+            guard !Task.isCancelled, self.isEnabled else {
+                if pausedPlayback != .none {
+                    await self.playbackController.resumeIfNeeded(pausedPlayback)
+                }
+                return
+            }
+            self.interruptedPlaybackSource = pausedPlayback
+
             do {
                 try self.audioRecorder.startRecording()
                 self.phase = .recording
@@ -289,6 +307,7 @@ final class SpeechTranscriptionService: ObservableObject {
                     self.modelManager.prepareModelInMemory(prewarm: false)
                 }
             } catch {
+                await self.resumeInterruptedPlaybackIfNeeded()
                 self.setErrorPhase(error.localizedDescription)
                 Self.logger.error("Failed to start audio capture: \(error.localizedDescription)")
             }
@@ -301,6 +320,7 @@ final class SpeechTranscriptionService: ObservableObject {
 
         guard samples.count >= Self.minimumRecordingSampleCount else {
             phase = .idle
+            scheduleResumeInterruptedPlayback()
             unloadModelIfNotKeptReady()
             return
         }
@@ -333,9 +353,28 @@ final class SpeechTranscriptionService: ObservableObject {
                 Self.logger.error("Transcription failed: \(error.localizedDescription)")
             }
 
+            await self.resumeInterruptedPlaybackIfNeeded()
             self.activeTranscriptionTask = nil
             self.unloadModelIfNotKeptReady()
         }
+    }
+
+    private func scheduleResumeInterruptedPlayback() {
+        let source = interruptedPlaybackSource
+        interruptedPlaybackSource = .none
+        guard source != .none else { return }
+
+        let controller = playbackController
+        Task { @MainActor in
+            await controller.resumeIfNeeded(source)
+        }
+    }
+
+    private func resumeInterruptedPlaybackIfNeeded() async {
+        let source = interruptedPlaybackSource
+        interruptedPlaybackSource = .none
+        guard source != .none else { return }
+        await playbackController.resumeIfNeeded(source)
     }
 
     private func unloadModelIfNotKeptReady() {

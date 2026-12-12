@@ -982,6 +982,97 @@ final class SpeechTranscriptionTests: XCTestCase {
         XCTAssertEqual(notificationCount, 1)
     }
 
+    func testDictationPausesPlayingAudioAndResumesAfterTranscription() async throws {
+        try createMockModelFiles()
+        let engine = MockSpeechEngine()
+        await engine.setTranscribeDelay(40_000_000)
+        let recorder = MockAudioRecorder()
+        let playbackController = MockPlaybackController(pauseResult: .spotify)
+        let settings = AppSettings(defaults: testDefaults)
+        settings.speechAutoPasteEnabled = false
+        settings.speechSoundFeedbackEnabled = false
+        settings.speechKeepModelReady = true
+        settings.speechTranscriptionEnabled = true
+
+        let manager = SpeechModelManager(storageDirectoryURL: tempRootDir, engine: engine)
+        let service = SpeechTranscriptionService(
+            settings: settings,
+            modelManager: manager,
+            audioRecorder: recorder,
+            playbackController: playbackController
+        )
+
+        service.toggleTranscription()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(playbackController.pauseCallCount, 1)
+        XCTAssertTrue(playbackController.resumedSources.isEmpty)
+        XCTAssertEqual(service.phase, .recording)
+
+        service.toggleTranscription()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(service.lastTranscript, "Hello world")
+        XCTAssertEqual(playbackController.resumedSources, [.spotify])
+    }
+
+    func testCancelDictationResumesInterruptedPlayback() async throws {
+        try createMockModelFiles()
+        let engine = MockSpeechEngine()
+        let recorder = MockAudioRecorder()
+        let playbackController = MockPlaybackController(pauseResult: .appleMusic)
+        let settings = AppSettings(defaults: testDefaults)
+        settings.speechAutoPasteEnabled = false
+        settings.speechSoundFeedbackEnabled = false
+        settings.speechKeepModelReady = true
+        settings.speechTranscriptionEnabled = true
+
+        let manager = SpeechModelManager(storageDirectoryURL: tempRootDir, engine: engine)
+        let service = SpeechTranscriptionService(
+            settings: settings,
+            modelManager: manager,
+            audioRecorder: recorder,
+            playbackController: playbackController
+        )
+
+        service.toggleTranscription()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(playbackController.pauseCallCount, 1)
+        XCTAssertEqual(service.phase, .recording)
+
+        service.cancelTranscription()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(service.phase, .idle)
+        XCTAssertEqual(playbackController.resumedSources, [.appleMusic])
+    }
+
+    func testDictationDoesNotResumeWhenNoPlaybackWasInterrupted() async throws {
+        try createMockModelFiles()
+        let engine = MockSpeechEngine()
+        let recorder = MockAudioRecorder()
+        let playbackController = MockPlaybackController(pauseResult: .none)
+        let settings = AppSettings(defaults: testDefaults)
+        settings.speechAutoPasteEnabled = false
+        settings.speechSoundFeedbackEnabled = false
+        settings.speechKeepModelReady = true
+        settings.speechTranscriptionEnabled = true
+
+        let manager = SpeechModelManager(storageDirectoryURL: tempRootDir, engine: engine)
+        let service = SpeechTranscriptionService(
+            settings: settings,
+            modelManager: manager,
+            audioRecorder: recorder,
+            playbackController: playbackController
+        )
+
+        service.toggleTranscription()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(playbackController.pauseCallCount, 1)
+
+        service.toggleTranscription()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(service.lastTranscript, "Hello world")
+        XCTAssertTrue(playbackController.resumedSources.isEmpty)
+    }
+
     private func createMockModelFiles() throws {
         let modelFolder = tempRootDir
             .appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(SpeechModelSpec.whisperLargeV3Turbo.id)", isDirectory: true)
@@ -995,5 +1086,25 @@ final class SpeechTranscriptionTests: XCTestCase {
         try FileManager.default.createDirectory(at: tokenizerDir, withIntermediateDirectories: true)
         try Data("{\"version\":\"1.0\"}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer.json"))
         try Data("{}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer_config.json"))
+    }
+}
+
+@MainActor
+private final class MockPlaybackController: PlaybackInterrupting {
+    let pauseResult: InterruptedPlaybackSource
+    var pauseCallCount = 0
+    var resumedSources: [InterruptedPlaybackSource] = []
+
+    init(pauseResult: InterruptedPlaybackSource) {
+        self.pauseResult = pauseResult
+    }
+
+    func pauseIfPlaying() async -> InterruptedPlaybackSource {
+        pauseCallCount += 1
+        return pauseResult
+    }
+
+    func resumeIfNeeded(_ source: InterruptedPlaybackSource) async {
+        resumedSources.append(source)
     }
 }

@@ -195,6 +195,44 @@ final class KeychainManagerTests: XCTestCase {
         XCTAssertEqual((vaultAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         XCTAssertEqual((keyAttrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }
+
+    func testReadsEncryptedVaultAcrossFreshInstanceWithoutPriorSave() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NewNetKeychainPersistence-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let serviceName = "com.newnet.tests.\(UUID().uuidString)"
+        let writer = KeychainManager(
+            service: serviceName,
+            storageDirectory: tempDir,
+            forceEncryptedFallback: true
+        )
+
+        let savedLastFM = await writer.save(key: "scrobble.lastfm.sessionKey", value: "session-123")
+        let savedLB = await writer.save(key: "scrobble.listenbrainz.token", value: "lb-token-456")
+        XCTAssertTrue(savedLastFM)
+        XCTAssertTrue(savedLB)
+
+        // Simulate a fresh launch/update reading credentials BEFORE any save() runs,
+        // even when Data Protection Keychain returns errSecItemNotFound (-25300).
+        let freshReader = KeychainManager(
+            service: serviceName,
+            storageDirectory: tempDir,
+            forceEncryptedFallback: false
+        )
+
+        let readLastFM = await freshReader.get(key: "scrobble.lastfm.sessionKey")
+        let readLB = await freshReader.get(key: "scrobble.listenbrainz.token")
+        XCTAssertEqual(readLastFM, "session-123")
+        XCTAssertEqual(readLB, "lb-token-456")
+
+        let deleted = await freshReader.delete(key: "scrobble.listenbrainz.token")
+        XCTAssertTrue(deleted)
+        let deletedRead = await freshReader.get(key: "scrobble.listenbrainz.token")
+        let remainingRead = await freshReader.get(key: "scrobble.lastfm.sessionKey")
+        XCTAssertNil(deletedRead)
+        XCTAssertEqual(remainingRead, "session-123")
+    }
 }
 
 @MainActor
@@ -1523,7 +1561,11 @@ final class UtilitiesServicesTests: XCTestCase {
     // MARK: - Quit on Close Tests
 
     func testQuitOnCloseExceptions() {
-        let service = QuitOnCloseService()
+        let suiteName = "NewNet.QuitOnCloseTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = QuitOnCloseService(userDefaults: defaults)
         let testBundle = "com.test.uniqueApp"
 
         service.addException(bundleIdentifier: testBundle)
@@ -1534,28 +1576,152 @@ final class UtilitiesServicesTests: XCTestCase {
     }
 
     func testQuitOnCloseBrowserAndFinderExclusion() {
-        let service = QuitOnCloseService()
+        let suiteName = "NewNet.QuitOnCloseExclusions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        // Finder and own app excluded
+        let service = QuitOnCloseService(userDefaults: defaults)
+
+        // Finder and own app remain protected
         XCTAssertTrue(service.isExcluded(bundleID: "com.apple.finder"))
         XCTAssertTrue(service.isExcluded(bundleID: Bundle.main.bundleIdentifier ?? "NihanviBuilds.NewNet"))
 
-        // Standard browsers excluded
-        XCTAssertTrue(service.isExcluded(bundleID: "com.apple.Safari"))
-        XCTAssertTrue(service.isExcluded(bundleID: "com.google.Chrome"))
-        XCTAssertTrue(service.isExcluded(bundleID: "org.mozilla.firefox"))
-        XCTAssertTrue(service.isExcluded(bundleID: "com.brave.Browser"))
-        XCTAssertTrue(service.isExcluded(bundleID: "company.thebrowser.Browser"))
-
-        // Standard user apps are NOT excluded by default
+        // Browsers and regular apps quit on close unless explicitly added to exceptions
+        XCTAssertFalse(service.isExcluded(bundleID: "com.apple.Safari"))
+        XCTAssertFalse(service.isExcluded(bundleID: "com.google.Chrome"))
+        XCTAssertFalse(service.isExcluded(bundleID: "org.mozilla.firefox"))
+        XCTAssertFalse(service.isExcluded(bundleID: "com.brave.Browser"))
+        XCTAssertFalse(service.isExcluded(bundleID: "company.thebrowser.Browser"))
         XCTAssertFalse(service.isExcluded(bundleID: "com.apple.calculator"))
         XCTAssertFalse(service.isExcluded(bundleID: "com.apple.TextEdit"))
 
-        // Adding user exception
+        // Explicit user exceptions are honored
         service.addException(bundleIdentifier: "com.apple.TextEdit")
         XCTAssertTrue(service.isExcluded(bundleID: "com.apple.TextEdit"))
         service.removeException(bundleIdentifier: "com.apple.TextEdit")
         XCTAssertFalse(service.isExcluded(bundleID: "com.apple.TextEdit"))
+    }
+
+    func testQuitOnCloseEnabledPersistence() {
+        let suiteName = "NewNet.QuitOnClosePersistence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let first = QuitOnCloseService(userDefaults: defaults)
+        XCTAssertFalse(first.isEnabled)
+
+        first.isEnabled = true
+        XCTAssertTrue(defaults.bool(forKey: QuitOnCloseService.enabledDefaultsKey))
+
+        let restored = QuitOnCloseService(userDefaults: defaults)
+        XCTAssertTrue(restored.isEnabled)
+    }
+
+    func testQuitOnCloseBundleProcessPathMatching() {
+        let bundle = "/Applications/Google Chrome.app"
+        XCTAssertTrue(QuitOnCloseService.isProcessPath(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            insideAppBundlePath: bundle
+        ))
+        XCTAssertTrue(QuitOnCloseService.isProcessPath(
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper",
+            insideAppBundlePath: bundle
+        ))
+        XCTAssertFalse(QuitOnCloseService.isProcessPath(
+            "/Applications/Google Chrome.app-helper/helper",
+            insideAppBundlePath: bundle
+        ))
+        XCTAssertFalse(QuitOnCloseService.isProcessPath(
+            "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+            insideAppBundlePath: "/System/Applications/Safari.app"
+        ))
+    }
+
+    func testQuitOnCloseReleaseHitArea() {
+        let buttonFrame = CGRect(x: 100, y: 40, width: 14, height: 14)
+
+        XCTAssertTrue(QuitOnCloseService.isReleasePointWithinCloseButton(
+            CGPoint(x: 107, y: 47),
+            armedPoint: CGPoint(x: 107, y: 47),
+            armedFrame: buttonFrame
+        ))
+        XCTAssertTrue(QuitOnCloseService.isReleasePointWithinCloseButton(
+            CGPoint(x: 118, y: 47),
+            armedPoint: CGPoint(x: 107, y: 47),
+            armedFrame: buttonFrame
+        ))
+        XCTAssertFalse(QuitOnCloseService.isReleasePointWithinCloseButton(
+            CGPoint(x: 150, y: 47),
+            armedPoint: CGPoint(x: 107, y: 47),
+            armedFrame: buttonFrame
+        ))
+
+        XCTAssertTrue(QuitOnCloseService.isReleasePointWithinCloseButton(
+            CGPoint(x: 112, y: 50),
+            armedPoint: CGPoint(x: 100, y: 40),
+            armedFrame: nil
+        ))
+        XCTAssertFalse(QuitOnCloseService.isReleasePointWithinCloseButton(
+            CGPoint(x: 140, y: 40),
+            armedPoint: CGPoint(x: 100, y: 40),
+            armedFrame: nil
+        ))
+    }
+
+    func testStatusBarPopoverExternalDismissalGuards() {
+        let baseTime = ContinuousClock.now
+        let withinGrace = baseTime + .milliseconds(100)
+        let afterGrace = baseTime + .milliseconds(350)
+
+        XCTAssertFalse(StatusBarController.shouldDismissForExternalInteraction(
+            openedAt: baseTime,
+            now: withinGrace,
+            pointerInStatusButton: false,
+            pointerInPopover: false
+        ))
+        XCTAssertFalse(StatusBarController.shouldDismissForExternalInteraction(
+            openedAt: baseTime,
+            now: afterGrace,
+            pointerInStatusButton: true,
+            pointerInPopover: false
+        ))
+        XCTAssertFalse(StatusBarController.shouldDismissForExternalInteraction(
+            openedAt: baseTime,
+            now: afterGrace,
+            pointerInStatusButton: false,
+            pointerInPopover: true
+        ))
+        XCTAssertTrue(StatusBarController.shouldDismissForExternalInteraction(
+            openedAt: baseTime,
+            now: afterGrace,
+            pointerInStatusButton: false,
+            pointerInPopover: false
+        ))
+    }
+
+    func testStatusBarPanelOriginPositioningAndClamping() {
+        let visibleScreen = NSRect(x: 0, y: 0, width: 1440, height: 875)
+        let panelSize = NSSize(width: 420, height: 500)
+
+        // Centered under an item safely away from right edge
+        let middleButton = NSRect(x: 800, y: 875, width: 80, height: 25)
+        let centeredOrigin = StatusBarController.panelOrigin(
+            forButtonFrame: middleButton,
+            panelSize: panelSize,
+            visibleScreenFrame: visibleScreen
+        )
+        XCTAssertEqual(centeredOrigin.x, 630)
+        XCTAssertEqual(centeredOrigin.y, 369)
+
+        // Clamped within right screen margin for items near right corner
+        let rightEdgeButton = NSRect(x: 1360, y: 875, width: 60, height: 25)
+        let clampedOrigin = StatusBarController.panelOrigin(
+            forButtonFrame: rightEdgeButton,
+            panelSize: panelSize,
+            visibleScreenFrame: visibleScreen
+        )
+        XCTAssertEqual(clampedOrigin.x, 1012)
+        XCTAssertEqual(clampedOrigin.y, 369)
     }
 
     // MARK: - NewNetTab Tests

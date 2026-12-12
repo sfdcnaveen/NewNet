@@ -12,6 +12,7 @@ struct DropdownPanel: View {
     let speedTestService: SpeedTestService
     let scrobbleCoordinator: ScrobbleCoordinator
     let utilitiesCoordinator: UtilitiesCoordinator
+    @Binding var selectedTab: NewNetTab
     var onSettingsTapped: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -20,7 +21,6 @@ struct DropdownPanel: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var isDropTarget = false
     @State private var shouldShowYTDLPPrompt = false
-    @State private var selectedTab: NewNetTab = .network
     @Namespace private var tabNamespace
 
     var body: some View {
