@@ -1,7 +1,7 @@
 <div align="center">
   <img src="app_icon.png" width="96" alt="NewNet App Icon" />
   <h1>NewNet</h1>
-  <p><strong>A native macOS menu bar companion for private voice dictation, media downloads, network monitoring, music tracking, and everyday Mac utilities.</strong></p>
+  <p><strong>A simple helper in the top bar of your Mac for voice typing, saving videos, watching internet speed, tracking songs, and handy Mac tools.</strong></p>
 
   <p>
     <a href="https://apple.com/macos"><img src="https://img.shields.io/badge/macOS-Native%20App-000000.svg?logo=apple&style=for-the-badge" alt="macOS Native App" /></a>
@@ -12,10 +12,10 @@
   </p>
 
   <p>
-    <a href="#-walkthrough">Walkthrough</a> ·
-    <a href="#-overview">Overview</a> ·
+    <a href="#-see-it-in-action">See It in Action</a> ·
+    <a href="#-what-newnet-does">What NewNet Does</a> ·
     <a href="#-features">Features</a> ·
-    <a href="#-installation">Installation</a> ·
+    <a href="#-how-to-install">How to Install</a> ·
     <a href="#-contributing">Contributing</a> ·
     <a href="#-license">License</a>
   </p>
@@ -29,16 +29,16 @@
 
 <br />
 
-**NewNet** is crafted specifically for macOS, combining fast downloads, on-device English speech-to-text, live network speeds, music scrobbling, and thoughtful Mac utilities inside a clean translucent menu bar popover.
+**NewNet** sits quietly at the top of your Mac screen. With one click, you can talk instead of type, save videos and songs, check your internet speed, keep your Mac awake, and keep everything neat and tidy.
 
 > [!IMPORTANT]
-> **System Requirement:** Designed for **Apple Silicon Macs** (M1 or later).
+> **What Mac You Need:** NewNet is made for **Apple Silicon Macs** (M1 or newer).
 
 ---
 
-## 🎬 Walkthrough
+## 🎬 See It in Action
 
-Explore NewNet in action — live menu bar network speeds, built-in speed tests, audio trimming, adaptive Light and Dark appearances, and everyday Mac utilities:
+Take a quick look at NewNet showing live internet speeds, testing Wi-Fi speed, trimming songs, switching between Light and Dark mode, and running helpful Mac tools:
 
 <div align="center">
   <img src="docs/assets/newnet-demo.gif" alt="NewNet Walkthrough" width="420" />
@@ -46,80 +46,81 @@ Explore NewNet in action — live menu bar network speeds, built-in speed tests,
 
 ---
 
-## ✨ Overview
+## ✨ What NewNet Does
 
-| Capability | What It Does |
+| Tool | What It Helps You Do |
 | :--- | :--- |
-| **Speech-to-Text** | Private, offline English voice dictation triggered anywhere on your Mac |
-| **Media Downloader** | Clean downloads for online videos, audio tracks, and animated GIFs |
-| **Audio Cutter** | Trim audio to exact timestamps or create custom iPhone ringtones |
-| **Mac Utilities** | Keep Awake timers, Clipboard History, Inverse Mouse Scrolling, Finder Cut & Paste, and Quit on Close |
-| **Music Tracking** | Live playback controls and automatic scrobbling for Apple Music and Spotify |
-| **Network Monitor** | Real-time menu bar speeds, traffic graph, per-app usage, and Internet speed test |
+| **Voice Typing** | Press a key, talk in English, and watch your words appear right on your screen |
+| **Video & Music Saver** | Paste a link to save videos, MP3 songs, or funny GIFs to your Mac |
+| **Song Cutter & Ringtones** | Cut out your favorite part of a song or make your own iPhone ringtone |
+| **Helpful Mac Tools** | Stop your Mac from sleeping, view things you copied, move files faster, and truly close apps |
+| **Music Tracker** | See what song is playing and save your music history automatically |
+| **Internet Speed Watcher** | Watch your internet speed live in the top bar and test how fast your Wi-Fi is |
 
 ---
 
 ## 🧭 Features
 
-### 🎙 Offline Speech-to-Text
-- **Instant Dictation Anywhere:** Press the **Fn** key anywhere on your Mac to start speaking in English, then press it again to stop and insert your text.
-- **On-Device Privacy:** After a quick one-time setup inside Settings, all voice transcription runs locally on your Mac with zero audio sent online.
-- **Minimal Menu Bar Indicator:** Shows an understated live waveform while listening and clear progress while preparing or transcribing right inside the menu bar.
-- **Seamless Insertion:** Types or pastes completed transcripts straight into your active text field, with automatic clipboard fallback.
-- **Keep Model Ready (Optional):** Leave the speech engine warm for near-instant repeat dictation, or turn it off to release resources automatically after each session.
+### 🎙 Talk Instead of Typing (Speech-to-Text)
+- **Talk Anywhere on Your Mac:** Press the **Fn** key once to start talking in English, and press **Fn** again when you finish. NewNet writes what you said straight into whatever app you are using!
+- **Smart Music Pause:** Listening to music when you start talking? NewNet automatically pauses your song so your microphone hears you clearly, then hits play again right after your words are typed.
+- **Private & Works Offline:** After a quick one-time download in Settings, NewNet understands your voice right on your Mac—no audio leaves your computer.
+- **Tiny Top-Bar Wave:** See a clean sound wave at the top of your screen while NewNet listens, without getting in your way.
+- **Fast Start Option:** Turn on **Keep Model Ready** in Settings if you dictate often and want zero waiting time.
 
 ---
 
-### ⚡️ Media Downloader & Audio Cutter
-- **Clean Media Saving:** Paste any supported video or audio link—or click a recently copied link—to save high-quality video, MP3 audio, or crisp animated GIFs without overwhelming format menus.
-- **Precision Audio Cutter:** Set exact start and end timestamps or apply one-click presets like First 30s and First 60s.
-- **Custom iPhone Ringtones:** Export trimmed audio directly as ready-to-use iPhone ringtones.
-- **Signed-In Downloads:** Optionally reuse your existing browser sign-in for members-only or age-restricted videos.
+### ⚡️ Video Saver & Song Cutter
+- **One-Click Downloads:** Copy a video or music link, open NewNet, and save it as a clear video, an MP3 song, or an animated GIF without confusing menus.
+- **Easy Song Trimmer:** Pick the exact start and end time of a song—or tap quick buttons like **First 30s** and **First 60s**—to save just the part you want.
+- **Custom iPhone Ringtones:** Turn any trimmed clip straight into a ringtone for your iPhone.
+- **Works with Signed-In Videos:** Optionally use your browser login to save members-only or age-checked videos you can already watch.
 
 ---
 
-### 🛠 Mac Productivity Utilities
-- **☕️ Keep Awake:** Prevent your Mac or display from sleeping indefinitely or with additive countdown timers (15m, 30m, 1h, 2h), optional closed-lid operation, and automatic low-battery safety below 10%.
-- **📋 Clipboard History:** Instantly search, filter by content type, and pin recent text snippets, links, images, and copied files.
-- **🖱 Inverse Mouse Scrolling:** Flip scroll wheel direction exclusively for external mice while preserving natural trackpad scrolling.
-- **✂️ Finder Cut & Paste:** Move files and folders smoothly in Finder using familiar Command-X and Command-V shortcuts.
-- **🛑 Quit on Close:** Automatically quit apps when their last window closes while keeping essential browsers and Finder active.
+### 🛠 Helpful Mac Tools
+- **☕️ Keep Awake:** Keep your Mac from falling asleep during big downloads or movies. Add quick timers (15m, 30m, 1h, or 2h), keep it awake even when the laptop lid is closed, and automatically stop if battery goes below 10%.
+- **📋 Clipboard History:** Never lose something you copied! Find old text, links, pictures, and files you copied earlier, search them fast, and pin your favorites.
+- **🖱 Better Mouse Wheel:** Flip the scroll wheel direction only for your plug-in mouse while keeping your laptop trackpad scrolling natural.
+- **✂️ Cut & Paste Files in Finder:** Move files and folders around in Finder using **Command + X** and **Command + V**, just like moving words in a note.
+- **🛑 Quit on Close:** Normally on a Mac, clicking the red close button leaves apps running hidden in the background. Turn this on and clicking **Close** completely quits the app right away (while keeping Finder safe and open).
 
 ---
 
-### 🎵 Music Tracking & Playback
-- **Automatic Scrobbling:** Sync tracks played in **Apple Music** and **Spotify** to **Last.fm** and **ListenBrainz**.
-- **Built-In Playback Controls:** View the current track, elapsed progress, and connection status directly from the menu bar panel.
+### 🎵 Music Tracker & Controls
+- **Save Your Listening History:** Connect **Last.fm** or **ListenBrainz** once to automatically keep track of every song you play in **Apple Music** and **Spotify**—and stay signed in safely even when you update NewNet.
+- **Quick Music Controls:** See what song is playing, play or pause, and jump tracks right from NewNet.
 
 ---
 
-### 📊 Network Monitor & Speed Test
-- **Live Menu Bar Speeds:** Monitor real-time download (`↓`) and upload (`↑`) speeds cleanly in your menu bar.
-- **Activity Graph & Per-App Usage:** Inspect recent network trends, session totals, and optional per-app bandwidth usage.
-- **Integrated Speed Test:** Measure download throughput, upload throughput, and connection latency on demand.
+### 📊 Internet Speed Watcher
+- **Always-On Speed Meter:** See live download (`↓`) and upload (`↑`) numbers sitting neatly in your top bar.
+- **Speed Chart & App List:** Check a clean graph of your recent internet speed and see which apps are using your internet.
+- **One-Click Speed Test:** Test your download speed, upload speed, and response time whenever the internet feels slow.
 
 ---
 
-### 🔒 Built with Native macOS Craft
-- **Adaptive Translucent Design:** Feels right at home in macOS Light and Dark modes, with customizable panel scaling (85% to 125%) and customizable tab order.
-- **Accessibility First:** Thoughtful **VoiceOver** descriptions across the menu bar and controls, plus tailored visual adaptations for **Reduce Transparency**, **Increase Contrast**, and **Reduce Motion**.
-- **Private & Up to Date:** No ads or analytics tracking; your accounts are protected by the macOS Keychain, clipboard history stays strictly on your Mac, and built-in update checks keep you on the latest release.
+### ✨ Made to Feel Natural on Mac
+- **Remembers Your Spot:** Open Settings and jump back without losing your place—NewNet keeps you on the exact tab you were using.
+- **Smooth Floating Window:** Opens cleanly from the top bar and stays steady even when you click around your desktop.
+- **Light & Dark Mode Ready:** Looks crisp day or night, lets you shrink or grow the window (85% to 125%), and lets you put tabs in the order you like.
+- **Built for Everyone:** Includes clear VoiceOver descriptions, adapts cleanly to Mac display settings, and has zero ads, zero tracking, and free one-click app updates.
 
 ---
 
-## 🚀 Installation
+## 🚀 How to Install
 
-1. Download the latest disk image from the [Releases](https://github.com/sfdcnaveen/NewNet/releases) page.
-2. Open the installer and drag **NewNet** into your **Applications** folder.
-3. Launch **NewNet** from Spotlight or Applications.
+1. Download the latest `NewNet.dmg` file from the [Releases](https://github.com/sfdcnaveen/NewNet/releases) page.
+2. Double-click the downloaded file and drag **NewNet** into your **Applications** folder.
+3. Open **NewNet** from Spotlight or Applications, and look for it in the top-right bar of your screen!
 
 <details>
-<summary><strong>First-Launch Tips & macOS Permissions</strong></summary>
+<summary><strong>Helpful First-Time Mac Tips & Permissions</strong></summary>
 
-- **First Launch:** Because NewNet is distributed directly outside the Mac App Store, macOS may ask you to confirm opening it. Control-click **NewNet** in **Applications** and choose **Open**, or open **System Settings > Privacy & Security** and select **Open Anyway**.
-- **Microphone:** Requested only if you turn on **Audio Transcription**.
-- **Accessibility:** Requested only for the global **Fn** dictation shortcut, automatic text insertion, **Clipboard History**, **Finder Cut & Paste**, **Inverse Mouse Scrolling**, and **Quit on Close**.
-- **Automation:** Requested only when connecting **Music Tracking** so NewNet can detect the currently playing song.
+- **First Time Opening:** Because NewNet comes from GitHub instead of the Mac App Store, macOS may ask if you are sure you want to open it. Right-click (or Control-click) **NewNet** in **Applications** and pick **Open**, or go to **System Settings > Privacy & Security** and click **Open Anyway**.
+- **Microphone:** Only asked if you turn on **Talk Instead of Typing (Speech-to-Text)**.
+- **Accessibility:** Only asked so NewNet can hear the **Fn** key, type your words, save **Clipboard History**, run **Cut & Paste in Finder**, flip mouse scrolling, and **Quit on Close**.
+- **Automation:** Only asked if you connect **Music Tracker** so NewNet can check which song is playing and pause/resume music while you talk.
 
 </details>
 
@@ -127,10 +128,10 @@ Explore NewNet in action — live menu bar network speeds, built-in speed tests,
 
 ## 🤝 Contributing
 
-Bug reports, ideas, and pull requests are welcome. Feel free to open an [Issue](https://github.com/sfdcnaveen/NewNet/issues) or submit a Pull Request on GitHub.
+Found a bug or have a fun idea? Feel free to open an [Issue](https://github.com/sfdcnaveen/NewNet/issues) or send a Pull Request on GitHub.
 
 ---
 
 ## 📄 License
 
-Distributed under the **MIT License**. See the [MIT License](LICENSE) for details.
+Free and open source under the **MIT License**. See [LICENSE](LICENSE) for details.
