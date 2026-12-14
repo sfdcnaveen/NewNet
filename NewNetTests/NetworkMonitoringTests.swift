@@ -1668,6 +1668,206 @@ final class UtilitiesServicesTests: XCTestCase {
         ))
     }
 
+    func testQuitOnCloseRequiresExplicitUserTrigger() {
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: nil,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+        ))
+    }
+
+    func testQuitOnCloseFailsClosedWhenAXUnavailable() {
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 1,
+            windowQuery: .unavailable
+        ))
+    }
+
+    func testQuitOnClosePreservesMultiWindowAndOpenTargetApps() {
+        // Closing one window while another remains open must not quit the app
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 2,
+            windowQuery: .available(standardWindowCount: 1, containsTargetWindow: false)
+        ))
+
+        // Canceled close click where the target window is still open must not quit
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 1, containsTargetWindow: true)
+        ))
+
+        // Closing a dialog in an app with 0 standard windows must not quit
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .keyboardShortcut,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 0,
+            windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+        ))
+    }
+
+    func testQuitOnCloseGuardsAndHideOnCloseBehavior() {
+        // Non-regular apps (menu bar / background agents) must never be auto-quit
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: false,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+        ))
+
+        // Modal sheet or dialog blocks termination
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: true,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: false,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+        ))
+
+        // ⌘H (no close trigger) must never terminate
+        XCTAssertFalse(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: nil,
+            wasHiddenBefore: false,
+            isHiddenNow: true,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+        ))
+
+        // Explicit close-button click hiding a single-window app (hide-on-close) terminates
+        XCTAssertTrue(QuitOnCloseService.shouldTerminateApp(
+            isEnabled: true,
+            isMonitoring: true,
+            isExcluded: false,
+            isRegularApp: true,
+            isTerminated: false,
+            hasBlockingModalOrSheet: false,
+            trigger: .closeButtonClick,
+            wasHiddenBefore: false,
+            isHiddenNow: true,
+            preCloseWindowCount: 1,
+            windowQuery: .available(standardWindowCount: 1, containsTargetWindow: true)
+        ))
+
+        // Standard last-window close via click, ⌘W, or Close menu terminates
+        for trigger in [
+            QuitOnCloseService.CloseTriggerSource.closeButtonClick,
+            .keyboardShortcut,
+            .menuItem
+        ] {
+            XCTAssertTrue(QuitOnCloseService.shouldTerminateApp(
+                isEnabled: true,
+                isMonitoring: true,
+                isExcluded: false,
+                isRegularApp: true,
+                isTerminated: false,
+                hasBlockingModalOrSheet: false,
+                trigger: trigger,
+                wasHiddenBefore: false,
+                isHiddenNow: false,
+                preCloseWindowCount: 1,
+                windowQuery: .available(standardWindowCount: 0, containsTargetWindow: false)
+            ))
+        }
+    }
+
+    func testQuitOnCloseShortcutDetectionAndSystemExclusions() {
+        XCTAssertTrue(QuitOnCloseService.isCloseWindowShortcut(
+            keyCode: 13,
+            flags: .maskCommand,
+            charactersIgnoringModifiers: "w"
+        ))
+        XCTAssertTrue(QuitOnCloseService.isCloseWindowShortcut(
+            keyCode: 13,
+            flags: [.maskCommand, .maskShift],
+            charactersIgnoringModifiers: "W"
+        ))
+        XCTAssertFalse(QuitOnCloseService.isCloseWindowShortcut(
+            keyCode: 13,
+            flags: [.maskCommand, .maskControl],
+            charactersIgnoringModifiers: "w"
+        ))
+        XCTAssertFalse(QuitOnCloseService.isCloseWindowShortcut(
+            keyCode: 12,
+            flags: .maskCommand,
+            charactersIgnoringModifiers: "q"
+        ))
+        XCTAssertFalse(QuitOnCloseService.isCloseWindowShortcut(
+            keyCode: 13,
+            flags: [],
+            charactersIgnoringModifiers: "w"
+        ))
+
+        let suiteName = "NewNet.QuitOnCloseSystemExclusions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let service = QuitOnCloseService(userDefaults: defaults)
+
+        XCTAssertTrue(service.isExcluded(bundleID: "com.apple.dock"))
+        XCTAssertTrue(service.isExcluded(bundleID: "com.apple.SystemUIServer"))
+        XCTAssertTrue(service.isExcluded(bundleID: "com.apple.SecurityAgent"))
+        XCTAssertTrue(service.isExcluded(bundleID: "com.apple.CoreServicesUIAgent"))
+    }
+
     func testStatusBarPopoverExternalDismissalGuards() {
         let baseTime = ContinuousClock.now
         let withinGrace = baseTime + .milliseconds(100)

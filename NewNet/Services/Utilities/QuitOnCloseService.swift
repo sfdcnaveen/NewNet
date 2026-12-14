@@ -2,7 +2,6 @@ import AppKit
 import ApplicationServices
 import Combine
 import CoreGraphics
-import Darwin
 import Foundation
 import os.log
 
@@ -12,21 +11,52 @@ final class QuitOnCloseService: ObservableObject {
     static let enabledDefaultsKey = "settings.quitOnCloseEnabled"
     static let exceptionsDefaultsKey = "settings.autoQuitExceptions"
 
+    enum CloseTriggerSource: Equatable, Sendable {
+        case closeButtonClick
+        case keyboardShortcut
+        case menuItem
+    }
+
+    enum WindowQueryResult: Equatable, Sendable {
+        case available(standardWindowCount: Int, containsTargetWindow: Bool)
+        case unavailable
+    }
+
+    private enum WindowInspection {
+        case standard
+        case nonStandard
+        case unavailable
+    }
+
     private struct ArmedCloseTarget {
         let pid: pid_t
+        let windowElement: AXUIElement?
         let point: CGPoint
         let frame: CGRect?
+        let preClickWindowCount: Int?
+        let wasHiddenBefore: Bool
+        let timestamp: ContinuousClock.Instant
+    }
+
+    private struct ArmedMenuCloseTarget {
+        let pid: pid_t
         let timestamp: ContinuousClock.Instant
     }
 
     private struct ResolvedCloseTarget {
         let pid: pid_t
+        let windowElement: AXUIElement?
         let frame: CGRect?
+        let preClickWindowCount: Int?
+        let wasHiddenBefore: Bool
     }
 
-    private enum TerminationTrigger {
-        case closeButtonClick
-        case lastWindowClosed
+    private struct UserCloseIntent {
+        let source: CloseTriggerSource
+        let targetWindow: AXUIElement?
+        let preCloseWindowCount: Int?
+        let wasHiddenBefore: Bool
+        let timestamp: ContinuousClock.Instant
     }
 
     @Published var isEnabled: Bool = false {
@@ -53,17 +83,21 @@ final class QuitOnCloseService: ObservableObject {
     private let userDefaults: UserDefaults
     private let suppressLiveMonitoringInTests: Bool
     private var exceptionSet: Set<String> = []
-    private var eligiblePIDs: Set<pid_t> = []
-    private var hadWindows: Set<pid_t> = []
+    private var trackedWindows: [pid_t: [AXUIElement]] = [:]
     private var observers: [pid_t: AXObserver] = [:]
-    private var pendingChecks: [pid_t: DispatchWorkItem] = [:]
-    private var terminationTasks: [pid_t: Task<Void, Never>] = [:]
-    private var intentionallyQuitBundlePaths: [pid_t: String] = [:]
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private var pendingChecks: [pid_t: Task<Void, Never>] = [:]
+    private var recentCloseIntents: [pid_t: UserCloseIntent] = [:]
+    private var mouseEventTap: CFMachPort?
+    private var mouseRunLoopSource: CFRunLoopSource?
+    private var keyEventTap: CFMachPort?
+    private var keyRunLoopSource: CFRunLoopSource?
     private var armedCloseTarget: ArmedCloseTarget?
+    private var armedMenuCloseTarget: ArmedMenuCloseTarget?
     private var isMonitoring: Bool = false
     private var cancellables: Set<AnyCancellable> = []
+
+    private static let closeIntentTTL: Duration = .milliseconds(1800)
+    private nonisolated static let ansiKeyCodeW: Int64 = 13
 
     private lazy var systemWideElement: AXUIElement = {
         let element = AXUIElementCreateSystemWide()
@@ -71,9 +105,20 @@ final class QuitOnCloseService: ObservableObject {
         return element
     }()
 
-    // System apps that should never be auto-quit
+    // Core macOS system UI/agent processes that should never be auto-quit.
     private static let defaultExcludedBundleIDs: Set<String> = [
         "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.loginwindow",
+        "com.apple.SystemUIServer",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.Spotlight",
+        "com.apple.WindowManager",
+        "com.apple.CoreServicesUIAgent",
+        "com.apple.SecurityAgent",
+        "com.apple.UserNotificationCenter",
+        "com.apple.appkit.xpc.openAndSavePanelService",
         Bundle.main.bundleIdentifier ?? "NihanviBuilds.NewNet"
     ]
 
@@ -92,18 +137,10 @@ final class QuitOnCloseService: ObservableObject {
         kAXMenuBarRole as String
     ]
 
-    private static let supportedWindowSubroles: Set<String> = [
-        kAXStandardWindowSubrole as String,
-        "AXFullScreenWindow",
-        kAXDialogSubrole as String
-    ]
-
     private static let appNotifications = [
         kAXWindowCreatedNotification,
-        kAXUIElementDestroyedNotification,
         kAXMainWindowChangedNotification,
-        kAXFocusedWindowChangedNotification,
-        kAXApplicationHiddenNotification
+        kAXFocusedWindowChangedNotification
     ]
 
     func isExcluded(bundleID: String) -> Bool {
@@ -141,6 +178,13 @@ final class QuitOnCloseService: ObservableObject {
                     }
                     if self.isEnabled && !self.isMonitoring && !self.suppressLiveMonitoringInTests {
                         self.startMonitoring()
+                    }
+                } else {
+                    if self.isMonitoring {
+                        self.stopMonitoring()
+                    }
+                    if self.isEnabled {
+                        self.hasPermissionError = true
                     }
                 }
             }
@@ -192,18 +236,13 @@ final class QuitOnCloseService: ObservableObject {
         )
         center.addObserver(
             self,
-            selector: #selector(handleAppDeactivated(_:)),
-            name: NSWorkspace.didDeactivateApplicationNotification,
-            object: nil
-        )
-        center.addObserver(
-            self,
             selector: #selector(handleAppTerminated(_:)),
             name: NSWorkspace.didTerminateApplicationNotification,
             object: nil
         )
 
         installMouseEventTap()
+        installKeyEventTap()
 
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             attach(app)
@@ -213,37 +252,105 @@ final class QuitOnCloseService: ObservableObject {
     }
 
     func stopMonitoring() {
-        guard isMonitoring || eventTap != nil || runLoopSource != nil else { return }
+        guard isMonitoring || mouseEventTap != nil || mouseRunLoopSource != nil || keyEventTap != nil || keyRunLoopSource != nil else { return }
         isMonitoring = false
 
         let center = NSWorkspace.shared.notificationCenter
         center.removeObserver(self, name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         center.removeObserver(self, name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        center.removeObserver(self, name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
         center.removeObserver(self, name: NSWorkspace.didTerminateApplicationNotification, object: nil)
 
         removeMouseEventTap()
+        removeKeyEventTap()
 
         for pid in Array(observers.keys) {
             detach(pid: pid)
         }
         observers.removeAll()
+        trackedWindows.removeAll()
         pendingChecks.values.forEach { $0.cancel() }
         pendingChecks.removeAll()
-        terminationTasks.values.forEach { $0.cancel() }
-        terminationTasks.removeAll()
-        intentionallyQuitBundlePaths.removeAll()
+        recentCloseIntents.removeAll()
         armedCloseTarget = nil
-        eligiblePIDs.removeAll()
-        hadWindows.removeAll()
+        armedMenuCloseTarget = nil
 
         Self.logger.notice("Quit on Close monitoring stopped")
     }
 
-    // MARK: - Global Close-Button Click Tap
+    // MARK: - Decision Logic
+
+    nonisolated static func shouldTerminateApp(
+        isEnabled: Bool,
+        isMonitoring: Bool,
+        isExcluded: Bool,
+        isRegularApp: Bool,
+        isTerminated: Bool,
+        hasBlockingModalOrSheet: Bool,
+        trigger: CloseTriggerSource?,
+        wasHiddenBefore: Bool,
+        isHiddenNow: Bool,
+        preCloseWindowCount: Int?,
+        windowQuery: WindowQueryResult
+    ) -> Bool {
+        guard isEnabled, isMonitoring, !isExcluded, isRegularApp, !isTerminated else {
+            return false
+        }
+        guard !hasBlockingModalOrSheet else {
+            return false
+        }
+        guard let trigger else {
+            return false
+        }
+
+        // Support hide-on-close apps only when an explicit user close action hid the app's sole window.
+        if isHiddenNow {
+            guard !wasHiddenBefore,
+                  let preCloseWindowCount,
+                  preCloseWindowCount == 1 else {
+                return false
+            }
+            switch trigger {
+            case .closeButtonClick, .keyboardShortcut, .menuItem:
+                return true
+            }
+        }
+
+        switch windowQuery {
+        case .unavailable:
+            // Never infer 0 windows from an Accessibility IPC timeout or error.
+            return false
+        case .available(let standardWindowCount, let containsTargetWindow):
+            if containsTargetWindow {
+                return false
+            }
+            if standardWindowCount > 0 {
+                return false
+            }
+            if let preCloseWindowCount, preCloseWindowCount <= 0 {
+                return false
+            }
+            return true
+        }
+    }
+
+    nonisolated static func isCloseWindowShortcut(
+        keyCode: Int64,
+        flags: CGEventFlags,
+        charactersIgnoringModifiers: String?
+    ) -> Bool {
+        guard flags.contains(.maskCommand), !flags.contains(.maskControl) else {
+            return false
+        }
+        if let chars = charactersIgnoringModifiers?.lowercased(), !chars.isEmpty {
+            return chars == "w"
+        }
+        return keyCode == ansiKeyCodeW
+    }
+
+    // MARK: - Global Close-Button & Shortcut Monitoring
 
     private func installMouseEventTap() {
-        guard eventTap == nil else { return }
+        guard mouseEventTap == nil else { return }
 
         let eventMask = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
         let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
@@ -256,99 +363,243 @@ final class QuitOnCloseService: ObservableObject {
             callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
                 let service = Unmanaged<QuitOnCloseService>.fromOpaque(refcon).takeUnretainedValue()
-                return service.handleCGEvent(type: type, event: event)
+                let isDisabled = (type == .tapDisabledByTimeout || type == .tapDisabledByUserInput)
+                let isMouseDown = (type == .leftMouseDown)
+                let isMouseUp = (type == .leftMouseUp)
+                let location = event.location
+                MainActor.assumeIsolated {
+                    if isDisabled {
+                        service.reEnableMouseTap()
+                    } else if isMouseDown {
+                        service.handleLeftMouseDownCGEvent(at: location)
+                    } else if isMouseUp {
+                        service.handleLeftMouseUpCGEvent(at: location)
+                    }
+                }
+                return Unmanaged.passUnretained(event)
             },
             userInfo: refcon
         ) else {
             hasPermissionError = true
-            Self.logger.error("Failed to create CGEvent tap for Quit on Close")
+            Self.logger.error("Failed to create mouse CGEvent tap for Quit on Close")
             return
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
 
-        eventTap = tap
-        runLoopSource = source
+        mouseEventTap = tap
+        mouseRunLoopSource = source
         CGEvent.tapEnable(tap: tap, enable: true)
         Self.logger.notice("Quit on Close mouse tap installed")
     }
 
     private func removeMouseEventTap() {
-        if let tap = eventTap {
+        if let tap = mouseEventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
-        if let source = runLoopSource {
+        if let source = mouseRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
+            mouseRunLoopSource = nil
         }
-        eventTap = nil
+        mouseEventTap = nil
     }
 
-    private func handleCGEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-                Self.logger.warning("Re-enabled Quit on Close mouse tap after system disable")
-            }
-            return Unmanaged.passUnretained(event)
+    private func installKeyEventTap() {
+        guard keyEventTap == nil else { return }
+
+        let eventMask = (1 << CGEventType.keyDown.rawValue)
+        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(eventMask),
+            callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let service = Unmanaged<QuitOnCloseService>.fromOpaque(refcon).takeUnretainedValue()
+                let isDisabled = (type == .tapDisabledByTimeout || type == .tapDisabledByUserInput)
+                if isDisabled {
+                    MainActor.assumeIsolated {
+                        service.reEnableKeyTap()
+                    }
+                } else if type == .keyDown {
+                    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                    let flags = event.flags
+                    let chars = NSEvent(cgEvent: event)?.charactersIgnoringModifiers
+                    if QuitOnCloseService.isCloseWindowShortcut(
+                        keyCode: keyCode,
+                        flags: flags,
+                        charactersIgnoringModifiers: chars
+                    ) {
+                        MainActor.assumeIsolated {
+                            service.handleCloseShortcutCGEvent()
+                        }
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: refcon
+        ) else {
+            Self.logger.warning("Failed to create key CGEvent tap for Quit on Close shortcut detection")
+            return
         }
 
-        guard isEnabled, isMonitoring else {
-            return Unmanaged.passUnretained(event)
-        }
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
 
-        let location = event.location
-        if type == .leftMouseDown {
-            // Arm synchronously on the main run-loop turn so trackpad tap-to-click resolves
-            // the window's close button before mouse-up closes or hides the window.
-            handleLeftMouseDown(at: location)
-        } else if type == .leftMouseUp {
-            let armedSnapshot = armedCloseTarget
-            armedCloseTarget = nil
-            Task { @MainActor [weak self] in
-                self?.handleLeftMouseUp(at: location, armed: armedSnapshot)
-            }
-        }
+        keyEventTap = tap
+        keyRunLoopSource = source
+        CGEvent.tapEnable(tap: tap, enable: true)
+        Self.logger.notice("Quit on Close keyboard tap installed")
+    }
 
-        return Unmanaged.passUnretained(event)
+    private func removeKeyEventTap() {
+        if let tap = keyEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = keyRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            keyRunLoopSource = nil
+        }
+        keyEventTap = nil
+    }
+
+    private func reEnableMouseTap() {
+        if let tap = mouseEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            Self.logger.warning("Re-enabled Quit on Close mouse tap after system disable")
+        }
+    }
+
+    private func reEnableKeyTap() {
+        if let tap = keyEventTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            Self.logger.warning("Re-enabled Quit on Close keyboard tap after system disable")
+        }
+    }
+
+    private func handleLeftMouseDownCGEvent(at location: CGPoint) {
+        guard isEnabled, isMonitoring else { return }
+        // Arm synchronously on the main run-loop turn so trackpad tap-to-click resolves
+        // the window's close button before mouse-up closes or hides the window.
+        handleLeftMouseDown(at: location)
+    }
+
+    private func handleLeftMouseUpCGEvent(at location: CGPoint) {
+        guard isEnabled, isMonitoring else { return }
+        let armedClose = armedCloseTarget
+        let armedMenu = armedMenuCloseTarget
+        armedCloseTarget = nil
+        armedMenuCloseTarget = nil
+        Task { @MainActor [weak self] in
+            self?.handleLeftMouseUp(at: location, armedClose: armedClose, armedMenu: armedMenu)
+        }
+    }
+
+    private func handleCloseShortcutCGEvent() {
+        guard isEnabled, isMonitoring else { return }
+        Task { @MainActor [weak self] in
+            self?.handleCloseShortcutTriggered()
+        }
     }
 
     private func handleLeftMouseDown(at point: CGPoint) {
         guard isEnabled, isMonitoring else {
             armedCloseTarget = nil
+            armedMenuCloseTarget = nil
             return
         }
 
         if let target = resolveCloseButtonTarget(at: point) {
             armedCloseTarget = ArmedCloseTarget(
                 pid: target.pid,
+                windowElement: target.windowElement,
                 point: point,
                 frame: target.frame,
+                preClickWindowCount: target.preClickWindowCount,
+                wasHiddenBefore: target.wasHiddenBefore,
                 timestamp: .now
             )
+            armedMenuCloseTarget = nil
             Self.logger.debug("QuitOnClose armed close target for pid \(target.pid, privacy: .public)")
         } else {
             armedCloseTarget = nil
+            if let menuPID = resolveCloseMenuItemPID(at: point) {
+                armedMenuCloseTarget = ArmedMenuCloseTarget(pid: menuPID, timestamp: .now)
+            } else {
+                armedMenuCloseTarget = nil
+            }
         }
     }
 
-    private func handleLeftMouseUp(at point: CGPoint, armed: ArmedCloseTarget?) {
-        guard isEnabled, isMonitoring, let armed else { return }
-        guard ContinuousClock.now - armed.timestamp <= .seconds(5) else { return }
+    private func handleLeftMouseUp(at point: CGPoint, armedClose: ArmedCloseTarget?, armedMenu: ArmedMenuCloseTarget?) {
+        guard isEnabled, isMonitoring else { return }
 
-        let upTarget = resolveCloseButtonTarget(at: point)
-        let matchesSameCloseButton = upTarget?.pid == armed.pid
-        let withinCloseHitArea = Self.isReleasePointWithinCloseButton(
-            point,
-            armedPoint: armed.point,
-            armedFrame: armed.frame
+        if let armed = armedClose, ContinuousClock.now - armed.timestamp <= .seconds(5) {
+            let upTarget = resolveCloseButtonTarget(at: point)
+            let matchesSameCloseButton = upTarget?.pid == armed.pid
+            let withinCloseHitArea = Self.isReleasePointWithinCloseButton(
+                point,
+                armedPoint: armed.point,
+                armedFrame: armed.frame
+            )
+
+            guard matchesSameCloseButton || withinCloseHitArea else { return }
+
+            Self.logger.notice("QuitOnClose close button clicked for pid \(armed.pid, privacy: .public)")
+            recentCloseIntents[armed.pid] = UserCloseIntent(
+                source: .closeButtonClick,
+                targetWindow: armed.windowElement,
+                preCloseWindowCount: armed.preClickWindowCount,
+                wasHiddenBefore: armed.wasHiddenBefore,
+                timestamp: .now
+            )
+            scheduleVerifiedQuitCheck(for: armed.pid, delay: .milliseconds(180))
+            return
+        }
+
+        // Handle File > Close menu item click (either click-open or click-drag-release).
+        if let menuPID = resolveCloseMenuItemPID(at: point) ?? armedMenu.flatMap({
+            ContinuousClock.now - $0.timestamp <= .seconds(10) ? $0.pid : nil
+        }) {
+            recordMenuOrShortcutCloseIntent(for: menuPID, source: .menuItem)
+        }
+    }
+
+    private func handleCloseShortcutTriggered() {
+        guard isEnabled, isMonitoring else { return }
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              isEligibleApp(frontmost) else {
+            return
+        }
+        recordMenuOrShortcutCloseIntent(for: frontmost.processIdentifier, source: .keyboardShortcut)
+    }
+
+    private func recordMenuOrShortcutCloseIntent(for pid: pid_t, source: CloseTriggerSource) {
+        guard let app = NSRunningApplication(processIdentifier: pid), isEligibleApp(app) else {
+            return
+        }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        let (query, _) = queryStandardWindows(of: appElement, targetWindow: nil)
+
+        guard case .available(let count, _) = query, count >= 1 else {
+            // Do not record close intent when AX fails or the app currently has no standard windows
+            // (e.g. closing an About or Preferences dialog in a background/windowless app).
+            return
+        }
+
+        recentCloseIntents[pid] = UserCloseIntent(
+            source: source,
+            targetWindow: nil,
+            preCloseWindowCount: count,
+            wasHiddenBefore: app.isHidden,
+            timestamp: .now
         )
-
-        guard matchesSameCloseButton || withinCloseHitArea else { return }
-
-        Self.logger.notice("QuitOnClose close button clicked for pid \(armed.pid, privacy: .public)")
-        scheduleTermination(for: armed.pid, trigger: .closeButtonClick)
+        scheduleVerifiedQuitCheck(for: pid, delay: .milliseconds(250))
     }
 
     nonisolated static func isReleasePointWithinCloseButton(
@@ -369,17 +620,26 @@ final class QuitOnCloseService: ObservableObject {
             return nil
         }
 
-        if let closeButton = matchingWindowCloseButton(from: hitElement) {
+        if let (closeButton, owningWindow) = matchingWindowCloseButton(from: hitElement) {
             var hitPID: pid_t = 0
             AXUIElementGetPid(closeButton, &hitPID)
             if let resolvedApp = resolveEligibleApp(forPID: hitPID) {
-                eligiblePIDs.insert(resolvedApp.processIdentifier)
-                return ResolvedCloseTarget(pid: resolvedApp.processIdentifier, frame: frame(of: closeButton))
+                let appElement = AXUIElementCreateApplication(resolvedApp.processIdentifier)
+                AXUIElementSetMessagingTimeout(appElement, 0.12)
+                let (query, _) = queryStandardWindows(of: appElement, targetWindow: owningWindow)
+                let preCount: Int? = if case .available(let count, _) = query { count } else { nil }
+                return ResolvedCloseTarget(
+                    pid: resolvedApp.processIdentifier,
+                    windowElement: owningWindow,
+                    frame: frame(of: closeButton),
+                    preClickWindowCount: preCount,
+                    wasHiddenBefore: resolvedApp.isHidden
+                )
             }
         }
 
         // Fallback for Electron / Chromium / custom-titlebar windows where AXUIElementCopyElementAtPosition
-        // returns an overlaid AXGroup / AXWebArea instead of the window's native AXCloseButton.
+        // returns an overlaid AXGroup / AXWebArea inside the window instead of the native AXCloseButton.
         var hitPID: pid_t = 0
         AXUIElementGetPid(hitElement, &hitPID)
         guard let resolvedApp = resolveEligibleApp(forPID: hitPID) else {
@@ -387,77 +647,107 @@ final class QuitOnCloseService: ObservableObject {
         }
 
         let targetPID = resolvedApp.processIdentifier
-        if let closeFrame = closeButtonFrameContaining(point: point, onAppPID: targetPID, hitElement: hitElement) {
-            eligiblePIDs.insert(targetPID)
-            return ResolvedCloseTarget(pid: targetPID, frame: closeFrame)
+        if let (closeFrame, hitWindow) = closeButtonFrameContaining(point: point, hitElement: hitElement) {
+            let appElement = AXUIElementCreateApplication(targetPID)
+            AXUIElementSetMessagingTimeout(appElement, 0.12)
+            let (query, _) = queryStandardWindows(of: appElement, targetWindow: hitWindow)
+            let preCount: Int? = if case .available(let count, _) = query { count } else { nil }
+            return ResolvedCloseTarget(
+                pid: targetPID,
+                windowElement: hitWindow,
+                frame: closeFrame,
+                preClickWindowCount: preCount,
+                wasHiddenBefore: resolvedApp.isHidden
+            )
         }
 
         return nil
+    }
+
+    private func resolveCloseMenuItemPID(at point: CGPoint) -> pid_t? {
+        var elementRef: AXUIElement?
+        let result = AXUIElementCopyElementAtPosition(systemWideElement, Float(point.x), Float(point.y), &elementRef)
+        guard result == .success, let hitElement = elementRef else {
+            return nil
+        }
+
+        var current: AXUIElement? = hitElement
+        for _ in 0..<2 {
+            guard let candidate = current else { break }
+            if attributeString(candidate, kAXRoleAttribute) == (kAXMenuItemRole as String) {
+                guard attributeBool(candidate, kAXEnabledAttribute) != false else { return nil }
+                let cmdChar = attributeString(candidate, "AXMenuItemCmdChar")?.uppercased()
+                let title = attributeString(candidate, kAXTitleAttribute) ?? ""
+                let isCloseCommand = (cmdChar == "W") || title.localizedCaseInsensitiveContains("close")
+                guard isCloseCommand else { return nil }
+
+                var pid: pid_t = 0
+                AXUIElementGetPid(candidate, &pid)
+                if let app = resolveEligibleApp(forPID: pid) {
+                    return app.processIdentifier
+                }
+                return nil
+            }
+            current = parentElement(of: candidate)
+        }
+
+        return nil
+    }
+
+    private func isEligibleApp(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated,
+              app.activationPolicy == .regular,
+              let bundleID = app.bundleIdentifier,
+              !bundleID.isEmpty,
+              !isExcluded(bundleID: bundleID) else {
+            return false
+        }
+        return true
     }
 
     private func resolveEligibleApp(forPID pid: pid_t) -> NSRunningApplication? {
-        guard pid != 0 else { return nil }
-
-        if let directApp = NSRunningApplication(processIdentifier: pid), !directApp.isTerminated {
-            let bundleID = directApp.bundleIdentifier ?? ""
-            if !isExcluded(bundleID: bundleID) && (directApp.activationPolicy == .regular || eligiblePIDs.contains(pid)) {
-                return directApp
-            }
-
-            if let exePath = directApp.executableURL?.path {
-                for regularApp in NSWorkspace.shared.runningApplications where regularApp.activationPolicy == .regular && !regularApp.isTerminated {
-                    guard let bundlePath = regularApp.bundleURL?.path,
-                          !isExcluded(bundleID: regularApp.bundleIdentifier ?? ""),
-                          Self.isProcessPath(exePath, insideAppBundlePath: bundlePath) else {
-                        continue
-                    }
-                    return regularApp
-                }
-            }
+        guard pid != 0,
+              let directApp = NSRunningApplication(processIdentifier: pid),
+              isEligibleApp(directApp) else {
+            return nil
         }
-
-        return nil
+        return directApp
     }
 
-    private func closeButtonFrameContaining(point: CGPoint, onAppPID pid: pid_t, hitElement: AXUIElement) -> CGRect? {
-        var windowsToInspect: [AXUIElement] = []
-
-        if let hitWindow = enclosingWindow(of: hitElement) {
-            windowsToInspect.append(hitWindow)
+    private func closeButtonFrameContaining(point: CGPoint, hitElement: AXUIElement) -> (CGRect, AXUIElement)? {
+        guard let hitWindow = enclosingWindow(of: hitElement) else {
+            return nil
         }
 
-        let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.08)
-        var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let allWindows = windowsRef as? [AXUIElement] {
-            for window in allWindows where !windowsToInspect.contains(where: { CFEqual($0, window) }) {
-                windowsToInspect.append(window)
+        // Fast reject clicks well below the titlebar area to avoid extra AX IPC on normal window clicks.
+        if let windowFrame = frame(of: hitWindow) {
+            guard windowFrame.insetBy(dx: -2, dy: -2).contains(point),
+                  point.y <= windowFrame.minY + 100 else {
+                return nil
             }
         }
 
-        for window in windowsToInspect {
-            if let windowFrame = frame(of: window), !windowFrame.insetBy(dx: -4, dy: -4).contains(point) {
-                continue
-            }
-
-            guard let closeButton = attributeElement(window, kAXCloseButtonAttribute),
-                  let closeFrame = frame(of: closeButton),
-                  closeFrame.insetBy(dx: -6, dy: -6).contains(point) else {
-                continue
-            }
-            return closeFrame
+        guard inspectStandardWindow(hitWindow) == .standard,
+              attributeBool(hitWindow, kAXModalAttribute) != true,
+              let closeButton = attributeElement(hitWindow, kAXCloseButtonAttribute),
+              attributeBool(closeButton, kAXEnabledAttribute) != false,
+              let closeFrame = frame(of: closeButton),
+              closeFrame.insetBy(dx: -2, dy: -2).contains(point) else {
+            return nil
         }
 
-        return nil
+        return (closeFrame, hitWindow)
     }
 
     private func enclosingWindow(of element: AXUIElement) -> AXUIElement? {
+        if attributeString(element, kAXRoleAttribute) == (kAXWindowRole as String) {
+            return element
+        }
         if let window = attributeElement(element, kAXWindowAttribute) {
             return window
         }
 
-        var walker: AXUIElement? = element
+        var walker: AXUIElement? = parentElement(of: element)
         for _ in 0..<12 {
             guard let node = walker else { break }
             if attributeString(node, kAXRoleAttribute) == (kAXWindowRole as String) {
@@ -468,15 +758,16 @@ final class QuitOnCloseService: ObservableObject {
         return nil
     }
 
-    private func matchingWindowCloseButton(from hitElement: AXUIElement) -> AXUIElement? {
+    private func matchingWindowCloseButton(from hitElement: AXUIElement) -> (AXUIElement, AXUIElement)? {
         var current: AXUIElement? = hitElement
 
-        for _ in 0..<4 {
+        for _ in 0..<3 {
             guard let candidate = current else { break }
 
             if attributeString(candidate, kAXSubroleAttribute) == (kAXCloseButtonSubrole as String),
-               isVerifiedWindowCloseButton(candidate) {
-                return candidate
+               attributeBool(candidate, kAXEnabledAttribute) != false,
+               let owningWindow = verifiedOwningStandardWindow(forCloseButton: candidate) {
+                return (candidate, owningWindow)
             }
 
             current = parentElement(of: candidate)
@@ -485,7 +776,7 @@ final class QuitOnCloseService: ObservableObject {
         return nil
     }
 
-    private func isVerifiedWindowCloseButton(_ button: AXUIElement) -> Bool {
+    private func verifiedOwningStandardWindow(forCloseButton button: AXUIElement) -> AXUIElement? {
         var walker: AXUIElement? = parentElement(of: button)
         var owningWindow: AXUIElement?
 
@@ -494,7 +785,7 @@ final class QuitOnCloseService: ObservableObject {
             let role = attributeString(node, kAXRoleAttribute)
 
             if let role, Self.nonWindowAncestorRoles.contains(role) {
-                return false
+                return nil
             }
 
             if role == (kAXWindowRole as String) {
@@ -509,39 +800,29 @@ final class QuitOnCloseService: ObservableObject {
             owningWindow = attributeElement(button, kAXWindowAttribute)
         }
 
-        guard let window = owningWindow else { return false }
+        guard let window = owningWindow,
+              inspectStandardWindow(window) == .standard,
+              attributeBool(window, kAXModalAttribute) != true else {
+            return nil
+        }
 
-        if let windowCloseButton = attributeElement(window, kAXCloseButtonAttribute),
-           CFEqual(windowCloseButton, button) {
-            return true
+        if let windowCloseButton = attributeElement(window, kAXCloseButtonAttribute) {
+            return CFEqual(windowCloseButton, button) ? window : nil
         }
 
         let directParentRole = parentElement(of: button).flatMap { attributeString($0, kAXRoleAttribute) }
-        guard directParentRole == (kAXWindowRole as String)
-                || directParentRole == (kAXToolbarRole as String)
-                || directParentRole == "AXTitleBar"
-                || directParentRole == (kAXGroupRole as String)
-                || directParentRole == (kAXSplitGroupRole as String) else {
-            return false
+        guard directParentRole == (kAXWindowRole as String) || directParentRole == "AXTitleBar" else {
+            return nil
         }
 
-        if let subrole = attributeString(window, kAXSubroleAttribute) {
-            return Self.supportedWindowSubroles.contains(subrole)
-        }
-
-        return true
+        return window
     }
 
-    // MARK: - AXObserver Attachment (⌘W / Background Hide Fallback)
+    // MARK: - AXObserver Attachment (Targeted Standard Window Tracking)
 
     private func attach(_ app: NSRunningApplication) {
+        guard isEligibleApp(app) else { return }
         let pid = app.processIdentifier
-        let bundleID = app.bundleIdentifier ?? ""
-
-        guard app.activationPolicy == .regular || eligiblePIDs.contains(pid) else { return }
-        guard !isExcluded(bundleID: bundleID) else { return }
-        eligiblePIDs.insert(pid)
-
         guard observers[pid] == nil else { return }
 
         var observerRef: AXObserver?
@@ -550,8 +831,8 @@ final class QuitOnCloseService: ObservableObject {
             { (observer, element, notification, refcon) in
                 guard let refcon else { return }
                 let service = Unmanaged<QuitOnCloseService>.fromOpaque(refcon).takeUnretainedValue()
-                Task { @MainActor in
-                    service.handleAXNotification(observer: observer, element: element, notification: notification as String)
+                Task { @MainActor [weak service] in
+                    service?.handleAXNotification(observer: observer, element: element, notification: notification as String)
                 }
             },
             &observerRef
@@ -573,204 +854,155 @@ final class QuitOnCloseService: ObservableObject {
     }
 
     private func detach(pid: pid_t) {
-        if let observer = observers[pid] {
+        if let observer = observers.removeValue(forKey: pid) {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
-        observers.removeValue(forKey: pid)
-        hadWindows.remove(pid)
-        eligiblePIDs.remove(pid)
-        pendingChecks[pid]?.cancel()
-        pendingChecks.removeValue(forKey: pid)
+        trackedWindows.removeValue(forKey: pid)
+        pendingChecks.removeValue(forKey: pid)?.cancel()
+        recentCloseIntents.removeValue(forKey: pid)
     }
 
     private func refreshWindows(pid: pid_t, observer: AXObserver) {
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.35)
 
-        let windows = standardWindows(of: appElement)
-        if !windows.isEmpty {
-            hadWindows.insert(pid)
-        }
+        let (query, windows) = queryStandardWindows(of: appElement, targetWindow: nil)
+        guard case .available = query else { return }
 
         for window in windows {
-            AXObserverAddNotification(observer, window, kAXUIElementDestroyedNotification as CFString, refcon)
+            trackStandardWindow(window, pid: pid, observer: observer)
         }
     }
 
+    private func trackStandardWindow(_ window: AXUIElement, pid: pid_t, observer: AXObserver) {
+        var existing = trackedWindows[pid] ?? []
+        guard !existing.contains(where: { CFEqual($0, window) }) else { return }
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        AXObserverAddNotification(observer, window, kAXUIElementDestroyedNotification as CFString, refcon)
+        existing.append(window)
+        trackedWindows[pid] = existing
+    }
+
     func handleAXNotification(observer: AXObserver, element: AXUIElement, notification: String) {
+        guard isEnabled, isMonitoring else { return }
+
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
         if pid == 0 {
             pid = observers.first(where: { CFEqual($0.value, observer) })?.key ?? 0
         }
-        guard pid != 0 else { return }
+        guard pid != 0, observers[pid] != nil else { return }
 
         if notification == (kAXWindowCreatedNotification as String) {
-            hadWindows.insert(pid)
-            pendingChecks[pid]?.cancel()
-            pendingChecks.removeValue(forKey: pid)
-            refreshWindows(pid: pid, observer: observer)
+            pendingChecks.removeValue(forKey: pid)?.cancel()
+            if inspectStandardWindow(element) == .standard {
+                trackStandardWindow(element, pid: pid, observer: observer)
+            } else {
+                refreshWindows(pid: pid, observer: observer)
+            }
             return
         }
 
         if notification == (kAXUIElementDestroyedNotification as String) {
-            let role = attributeString(element, kAXRoleAttribute)
-            if role == nil || role == (kAXWindowRole as String) {
-                guard hadWindows.contains(pid) else { return }
-                scheduleQuitCheck(pid: pid, delay: 0.08)
+            guard var windows = trackedWindows[pid],
+                  let matchIndex = windows.firstIndex(where: { CFEqual($0, element) }) else {
+                return
             }
+            windows.remove(at: matchIndex)
+            trackedWindows[pid] = windows
+
+            // Only proceed if a user-initiated close action is active for this app.
+            guard activeCloseIntent(for: pid) != nil else {
+                return
+            }
+            scheduleVerifiedQuitCheck(for: pid, delay: .milliseconds(180))
             return
         }
 
         if notification == (kAXMainWindowChangedNotification as String)
-            || notification == (kAXFocusedWindowChangedNotification as String)
-            || notification == (kAXApplicationHiddenNotification as String) {
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, 0.25)
-            if !standardWindows(of: appElement).isEmpty {
-                hadWindows.insert(pid)
-            } else if hadWindows.contains(pid) {
-                scheduleQuitCheck(pid: pid, delay: 0.12)
+            || notification == (kAXFocusedWindowChangedNotification as String) {
+            // Focus/main window changes are only inspected when paired with an explicit user close intent
+            // (for example, apps that hide/orderOut their last window on ⌘W instead of destroying it).
+            guard activeCloseIntent(for: pid) != nil else {
+                return
             }
+            scheduleVerifiedQuitCheck(for: pid, delay: .milliseconds(180))
         }
     }
 
-    private func scheduleQuitCheck(pid: pid_t, delay: TimeInterval) {
-        pendingChecks[pid]?.cancel()
-
-        let workItem = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.isMonitoring else { return }
-                self.performLastWindowQuitCheck(pid: pid)
-            }
+    private func activeCloseIntent(for pid: pid_t) -> UserCloseIntent? {
+        guard let intent = recentCloseIntents[pid] else { return nil }
+        if ContinuousClock.now - intent.timestamp <= Self.closeIntentTTL {
+            return intent
         }
-        pendingChecks[pid] = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        recentCloseIntents.removeValue(forKey: pid)
+        return nil
     }
 
-    private func performLastWindowQuitCheck(pid: pid_t) {
-        pendingChecks.removeValue(forKey: pid)
-        guard terminationTasks[pid] == nil else { return }
+    private func scheduleVerifiedQuitCheck(for pid: pid_t, delay: Duration) {
+        pendingChecks.removeValue(forKey: pid)?.cancel()
+
+        pendingChecks[pid] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.isEnabled, self.isMonitoring else { return }
+            self.pendingChecks.removeValue(forKey: pid)
+            self.performVerifiedQuitCheck(for: pid)
+        }
+    }
+
+    private func performVerifiedQuitCheck(for pid: pid_t) {
+        guard let intent = activeCloseIntent(for: pid) else { return }
 
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
             detach(pid: pid)
             return
         }
 
-        guard app.activationPolicy == .regular || eligiblePIDs.contains(pid) else {
+        guard isEligibleApp(app) else {
             detach(pid: pid)
             return
         }
 
-        // Preserve standard macOS ⌘H Hide behavior; explicit close-button clicks use .closeButtonClick.
-        guard !app.isHidden else { return }
-
-        let bundleID = app.bundleIdentifier ?? ""
-        guard !isExcluded(bundleID: bundleID) else { return }
-
+        let hasModalOrSheet = hasBlockingModalDialogOrSheet(pid: pid)
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.35)
-        let windows = standardWindows(of: appElement)
+        let (windowQuery, _) = queryStandardWindows(of: appElement, targetWindow: intent.targetWindow)
 
-        if (windows.isEmpty && hadWindows.contains(pid)) || (app.activationPolicy != .regular && eligiblePIDs.contains(pid)) {
-            Self.logger.notice("QuitOnClose last-window/background check terminating \(app.localizedName ?? "\(pid)", privacy: .public)")
-            scheduleTermination(for: pid, trigger: .lastWindowClosed)
+        guard Self.shouldTerminateApp(
+            isEnabled: isEnabled,
+            isMonitoring: isMonitoring,
+            isExcluded: isExcluded(bundleID: app.bundleIdentifier ?? ""),
+            isRegularApp: app.activationPolicy == .regular,
+            isTerminated: app.isTerminated,
+            hasBlockingModalOrSheet: hasModalOrSheet,
+            trigger: intent.source,
+            wasHiddenBefore: intent.wasHiddenBefore,
+            isHiddenNow: app.isHidden,
+            preCloseWindowCount: intent.preCloseWindowCount,
+            windowQuery: windowQuery
+        ) else {
+            if intent.source == .closeButtonClick,
+               case .available(let count, let containsTarget) = windowQuery,
+               count > 0, !containsTarget {
+                // Target window closed while other standard windows remain open; consume this click intent.
+                recentCloseIntents.removeValue(forKey: pid)
+            }
+            return
+        }
+
+        recentCloseIntents.removeValue(forKey: pid)
+        let appName = app.localizedName ?? "\(pid)"
+        Self.logger.notice("QuitOnClose gracefully terminating \(appName, privacy: .public) (pid \(pid, privacy: .public))")
+        // Use graceful NSRunningApplication.terminate() only; never forceTerminate or SIGKILL,
+        // so apps can prompt to save unsaved documents or finish critical work cleanly.
+        let accepted = app.terminate()
+        if !accepted {
+            Self.logger.notice("QuitOnClose respected termination deferral/cancel from \(appName, privacy: .public)")
         }
     }
 
-    // MARK: - Complete Termination (No Background Processes)
-
-    private func scheduleTermination(for pid: pid_t, trigger: TerminationTrigger) {
-        terminationTasks[pid]?.cancel()
-
-        terminationTasks[pid] = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                self.terminationTasks.removeValue(forKey: pid)
-            }
-
-            if trigger == .closeButtonClick {
-                try? await Task.sleep(for: .milliseconds(140))
-            }
-
-            guard !Task.isCancelled, self.isEnabled, self.isMonitoring else { return }
-            guard let app = NSRunningApplication(processIdentifier: pid) else {
-                self.detach(pid: pid)
-                return
-            }
-
-            let bundleID = app.bundleIdentifier ?? ""
-            guard !self.isExcluded(bundleID: bundleID) else { return }
-            guard app.activationPolicy == .regular || self.eligiblePIDs.contains(pid) else { return }
-
-            let bundleURL = app.bundleURL
-            let bundlePath = bundleURL?.path
-            let appName = app.localizedName ?? "\(pid)"
-
-            if !app.isTerminated {
-                if self.hasBlockingModalDialogOrSheet(pid: pid) {
-                    Self.logger.notice("QuitOnClose deferring quit for \(appName, privacy: .public) due to open modal sheet or dialog")
-                    return
-                }
-
-                if let bundlePath {
-                    self.intentionallyQuitBundlePaths[pid] = bundlePath
-                }
-
-                Self.logger.notice("QuitOnClose terminating \(appName, privacy: .public) (pid \(pid, privacy: .public))")
-                let acceptedTerminate = app.terminate()
-                self.terminateMatchingRunningApps(bundleID: bundleID, bundleURL: bundleURL, primaryPID: pid, force: false)
-
-                let waitMs = acceptedTerminate ? 800 : 350
-                try? await Task.sleep(for: .milliseconds(waitMs))
-                guard !Task.isCancelled else { return }
-
-                if !app.isTerminated {
-                    if self.hasBlockingModalDialogOrSheet(pid: pid) {
-                        self.intentionallyQuitBundlePaths.removeValue(forKey: pid)
-                        Self.logger.notice("QuitOnClose respecting confirmation sheet or dialog for \(appName, privacy: .public)")
-                        return
-                    }
-
-                    Self.logger.notice("QuitOnClose force terminating \(appName, privacy: .public) (pid \(pid, privacy: .public))")
-                    _ = app.forceTerminate()
-                }
-
-                self.terminateMatchingRunningApps(bundleID: bundleID, bundleURL: bundleURL, primaryPID: pid, force: true)
-            }
-
-            self.detach(pid: pid)
-
-            if let pathToClean = self.intentionallyQuitBundlePaths.removeValue(forKey: pid) ?? bundlePath {
-                Self.scheduleOrphanedProcessCleanup(bundlePath: pathToClean)
-            }
-        }
-    }
-
-    private func terminateMatchingRunningApps(bundleID: String, bundleURL: URL?, primaryPID: pid_t, force: Bool) {
-        var candidates: [NSRunningApplication] = []
-        if !bundleID.isEmpty {
-            candidates.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: bundleID))
-        }
-        if let bundlePath = bundleURL?.path {
-            for running in NSWorkspace.shared.runningApplications {
-                if let exePath = running.executableURL?.path,
-                   Self.isProcessPath(exePath, insideAppBundlePath: bundlePath) {
-                    candidates.append(running)
-                }
-            }
-        }
-
-        var seenPIDs: Set<pid_t> = [primaryPID, ProcessInfo.processInfo.processIdentifier]
-        for candidate in candidates {
-            let candidatePID = candidate.processIdentifier
-            guard seenPIDs.insert(candidatePID).inserted, !candidate.isTerminated else { continue }
-            let candidateBundleID = candidate.bundleIdentifier ?? ""
-            guard !isExcluded(bundleID: candidateBundleID) else { continue }
-            _ = force ? candidate.forceTerminate() : candidate.terminate()
-        }
-    }
+    // MARK: - Process Path Helper
 
     nonisolated static func isProcessPath(_ path: String, insideAppBundlePath bundlePath: String) -> Bool {
         guard !path.isEmpty,
@@ -782,136 +1014,81 @@ final class QuitOnCloseService: ObservableObject {
         return path.hasPrefix(normalizedPrefix)
     }
 
-    nonisolated private static func scheduleOrphanedProcessCleanup(bundlePath: String) {
-        guard bundlePath.hasSuffix(".app"), !bundlePath.hasPrefix("/System/") else { return }
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        Task.detached(priority: .utility) {
-            try? await Task.sleep(for: .milliseconds(250))
-            await terminateOrphanedBundleProcesses(bundlePath: bundlePath, excludedPIDs: [selfPID])
-        }
-    }
-
-    @concurrent
-    nonisolated private static func terminateOrphanedBundleProcesses(bundlePath: String, excludedPIDs: Set<pid_t>) async {
-        guard bundlePath.hasSuffix(".app"), !bundlePath.hasPrefix("/System/") else { return }
-
-        let targetUID = getuid()
-        let matchingPIDs = findProcesses(insideAppBundlePath: bundlePath, ownerUID: targetUID, excludedPIDs: excludedPIDs)
-        guard !matchingPIDs.isEmpty else { return }
-
-        for pid in matchingPIDs {
-            _ = Darwin.kill(pid, SIGTERM)
-        }
-
-        try? await Task.sleep(for: .milliseconds(350))
-
-        for pid in matchingPIDs where Darwin.kill(pid, 0) == 0 {
-            _ = Darwin.kill(pid, SIGKILL)
-        }
-    }
-
-    nonisolated private static func findProcesses(insideAppBundlePath bundlePath: String, ownerUID: uid_t, excludedPIDs: Set<pid_t>) -> [pid_t] {
-        let initialCount = Int(proc_listallpids(nil, 0))
-        guard initialCount > 0 else { return [] }
-
-        var pids = [pid_t](repeating: 0, count: initialCount + 32)
-        let bytesReturned = pids.withUnsafeMutableBytes { rawBuffer in
-            proc_listallpids(rawBuffer.baseAddress, Int32(rawBuffer.count))
-        }
-        guard bytesReturned > 0 else { return [] }
-
-        let actualCount = min(Int(bytesReturned) / MemoryLayout<pid_t>.stride, pids.count)
-        var pathBuffer = [CChar](repeating: 0, count: 4096)
-        var matched: [pid_t] = []
-
-        for index in 0..<actualCount {
-            let pid = pids[index]
-            guard pid > 1, !excludedPIDs.contains(pid) else { continue }
-
-            var bsdInfo = proc_bsdinfo()
-            let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
-            let readSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, infoSize)
-            guard readSize == infoSize, bsdInfo.pbi_uid == ownerUID else { continue }
-
-            let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
-            guard pathLen > 0 else { continue }
-
-            let executablePath = pathBuffer.withUnsafeBufferPointer { ptr -> String in
-                guard let base = ptr.baseAddress else { return "" }
-                return String(cString: base)
-            }
-            if isProcessPath(executablePath, insideAppBundlePath: bundlePath) {
-                matched.append(pid)
-            }
-        }
-
-        return matched
-    }
-
     // MARK: - App Notifications
 
     @objc private func handleAppLaunched(_ notification: Notification) {
-        guard isEnabled else { return }
+        guard isEnabled, isMonitoring else { return }
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         attach(app)
     }
 
     @objc private func handleAppActivated(_ notification: Notification) {
-        guard isEnabled else { return }
+        guard isEnabled, isMonitoring else { return }
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         attach(app)
         let pid = app.processIdentifier
-        if observers[pid] != nil {
-            let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, 0.25)
-            if !standardWindows(of: appElement).isEmpty {
-                hadWindows.insert(pid)
-            }
+        if let observer = observers[pid] {
+            refreshWindows(pid: pid, observer: observer)
         }
-    }
-
-    @objc private func handleAppDeactivated(_ notification: Notification) {
-        guard isEnabled else { return }
-        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        let pid = app.processIdentifier
-        guard eligiblePIDs.contains(pid), hadWindows.contains(pid) else { return }
-        scheduleQuitCheck(pid: pid, delay: 0.15)
     }
 
     @objc private func handleAppTerminated(_ notification: Notification) {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-        let pid = app.processIdentifier
-        terminationTasks[pid]?.cancel()
-        terminationTasks.removeValue(forKey: pid)
-        if let bundlePath = intentionallyQuitBundlePaths.removeValue(forKey: pid) {
-            Self.scheduleOrphanedProcessCleanup(bundlePath: bundlePath)
-        }
-        detach(pid: pid)
+        detach(pid: app.processIdentifier)
     }
 
     // MARK: - Window & Accessibility Inspection
 
-    private func standardWindows(of appElement: AXUIElement) -> [AXUIElement] {
+    private func queryStandardWindows(
+        of appElement: AXUIElement,
+        targetWindow: AXUIElement?
+    ) -> (result: WindowQueryResult, elements: [AXUIElement]) {
         var windowsRef: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
-
-        guard result == .success, let windows = windowsRef as? [AXUIElement] else {
-            return []
+        let axResult = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        guard axResult == .success, let windows = windowsRef as? [AXUIElement] else {
+            return (.unavailable, [])
         }
 
-        return windows.filter { isStandardWindow($0) }
+        var standard: [AXUIElement] = []
+        for window in windows {
+            switch inspectStandardWindow(window) {
+            case .standard:
+                standard.append(window)
+            case .nonStandard:
+                continue
+            case .unavailable:
+                return (.unavailable, [])
+            }
+        }
+
+        let containsTarget = targetWindow.map { target in
+            standard.contains { CFEqual($0, target) }
+        } ?? false
+
+        return (.available(standardWindowCount: standard.count, containsTargetWindow: containsTarget), standard)
     }
 
-    private func isStandardWindow(_ window: AXUIElement) -> Bool {
-        guard attributeString(window, kAXRoleAttribute) == (kAXWindowRole as String) else {
-            return false
+    private func inspectStandardWindow(_ window: AXUIElement) -> WindowInspection {
+        var roleRef: CFTypeRef?
+        let roleResult = AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleRef)
+        if roleResult == .cannotComplete || roleResult == .apiDisabled {
+            return .unavailable
+        }
+        guard roleResult == .success, let role = roleRef as? String, role == (kAXWindowRole as String) else {
+            return .nonStandard
         }
 
-        guard let subrole = attributeString(window, kAXSubroleAttribute) else {
-            return false
+        var subroleRef: CFTypeRef?
+        let subroleResult = AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleRef)
+        if subroleResult == .cannotComplete || subroleResult == .apiDisabled {
+            return .unavailable
+        }
+        guard subroleResult == .success, let subrole = subroleRef as? String else {
+            return .nonStandard
         }
 
-        return subrole == (kAXStandardWindowSubrole as String) || subrole == "AXFullScreenWindow"
+        let isStandard = subrole == (kAXStandardWindowSubrole as String) || subrole == "AXFullScreenWindow"
+        return isStandard ? .standard : .nonStandard
     }
 
     private func hasBlockingModalDialogOrSheet(pid: pid_t) -> Bool {
@@ -919,8 +1096,12 @@ final class QuitOnCloseService: ObservableObject {
         AXUIElementSetMessagingTimeout(appElement, 0.25)
 
         var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else {
+        let result = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        if result == .cannotComplete || result == .apiDisabled {
+            // Fail closed when AX cannot inspect dialogs.
+            return true
+        }
+        guard result == .success, let windows = windowsRef as? [AXUIElement] else {
             return false
         }
 
