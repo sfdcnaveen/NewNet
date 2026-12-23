@@ -1,5 +1,6 @@
 import XCTest
 import CryptoKit
+import Darwin
 @testable import NewNet
 
 @MainActor
@@ -402,6 +403,7 @@ final class ScrobbleCoordinatorTests: XCTestCase {
             detectionService: mockDetection,
             lastFMService: mockLastFM,
             listenBrainzService: mockListenBrainz,
+            artworkService: MockAlbumArtworkService(),
             keychain: keychain
         )
     }
@@ -637,6 +639,10 @@ final class ScrobbleCoordinatorTests: XCTestCase {
         // ListenBrainz succeeded even though Last.fm failed
         XCTAssertEqual(mockListenBrainz.scrobbleCallCount, 1)
         XCTAssertEqual(mockLastFM.scrobbleCallCount, 0)
+        XCTAssertFalse(coordinator.currentTrackLastFMScrobbled)
+        XCTAssertTrue(coordinator.currentTrackLastFMFailed)
+        XCTAssertTrue(coordinator.currentTrackListenBrainzScrobbled)
+        XCTAssertFalse(coordinator.currentTrackListenBrainzFailed)
     }
 
     func testDisconnectRemovesCredentialsAndDisables() async {
@@ -1987,6 +1993,755 @@ final class UtilitiesServicesTests: XCTestCase {
 
         // Stop polling cleanly in test environment
         PermissionsManager.shared.stopPolling()
+    }
+}
+
+// MARK: - Discord Rich Presence Tests
+
+private actor MockAlbumArtworkService: AlbumArtworkServiceProtocol {
+    var resultToReturn: AlbumArtworkResult = .empty
+    var resolveCallCount = 0
+
+    func setResult(_ result: AlbumArtworkResult) {
+        resultToReturn = result
+    }
+
+    func resolveArtwork(for track: TrackMetadata) async -> AlbumArtworkResult {
+        resolveCallCount += 1
+        return resultToReturn
+    }
+}
+
+private actor MockDiscordRichPresence: DiscordRichPresenceServiceProtocol {
+    var updateCalls: [(payload: DiscordPresencePayload, applicationID: String)] = []
+    var clearCallCount = 0
+    var disconnectCallCount = 0
+    var statusToReturn: DiscordIPCStatus = .connected
+    var didSendToReturn: Bool = true
+
+    func updateActivity(_ payload: DiscordPresencePayload, applicationID: String) async -> DiscordIPCUpdateResult {
+        updateCalls.append((payload: payload, applicationID: applicationID))
+        return DiscordIPCUpdateResult(status: statusToReturn, didSend: didSendToReturn)
+    }
+
+    func setDidSend(_ value: Bool) {
+        didSendToReturn = value
+    }
+
+    func clearActivity(applicationID: String) async -> DiscordIPCStatus {
+        clearCallCount += 1
+        return statusToReturn
+    }
+
+    func disconnect() async {
+        disconnectCallCount += 1
+    }
+}
+
+nonisolated private final class MockDiscordIPCServer: @unchecked Sendable {
+    let socketPath: String
+    private let listenFD: Int32
+    private var clientFD: Int32 = -1
+    private let queue = DispatchQueue(label: "test.discord.ipc.server")
+    private let lock = NSLock()
+    private var _receivedFrames: [(opcode: UInt32, json: [String: Any])] = []
+    private var stopped = false
+
+    var receivedFrames: [(opcode: UInt32, json: [String: Any])] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _receivedFrames
+    }
+
+    init() throws {
+        // Keep socket path short enough for macOS sockaddr_un.sun_path (104 bytes).
+        let shortID = UUID().uuidString.prefix(8)
+        self.socketPath = "/tmp/nn-drpc-\(shortID).sock"
+        unlink(socketPath)
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "MockDiscordIPCServer", code: Int(errno))
+        }
+        self.listenFD = fd
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = socketPath.utf8CString.map { UInt8(bitPattern: $0) }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.copyBytes(from: bytes)
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRes == 0, Darwin.listen(fd, 1) == 0 else {
+            Darwin.close(fd)
+            unlink(socketPath)
+            throw NSError(domain: "MockDiscordIPCServer", code: Int(errno))
+        }
+
+        queue.async { [weak self] in
+            self?.serve()
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        lock.lock()
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        let cfd = clientFD
+        clientFD = -1
+        lock.unlock()
+
+        if cfd >= 0 { Darwin.close(cfd) }
+        Darwin.close(listenFD)
+        unlink(socketPath)
+    }
+
+    private func serve() {
+        let accepted = Darwin.accept(listenFD, nil, nil)
+        guard accepted >= 0 else { return }
+
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            Darwin.close(accepted)
+            return
+        }
+        clientFD = accepted
+        lock.unlock()
+
+        var didSendPing = false
+        while true {
+            guard let headerData = readExact(fd: accepted, count: DiscordIPCFraming.headerLength),
+                  let header = DiscordIPCFraming.decodeHeader(headerData) else {
+                break
+            }
+            let body = header.length > 0 ? (readExact(fd: accepted, count: Int(header.length)) ?? Data()) : Data()
+            let json = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+
+            lock.lock()
+            _receivedFrames.append((opcode: header.opcode, json: json))
+            lock.unlock()
+
+            if header.opcode == DiscordIPCOpcode.handshake.rawValue {
+                let ready: [String: Any] = ["cmd": "DISPATCH", "evt": "READY", "data": ["v": 1]]
+                if let readyData = try? JSONSerialization.data(withJSONObject: ready) {
+                    sendFrame(fd: accepted, opcode: .frame, payload: readyData)
+                }
+            } else if header.opcode == DiscordIPCOpcode.frame.rawValue {
+                // Inject a PING once before replying to verify client PONG handling.
+                if !didSendPing {
+                    didSendPing = true
+                    sendFrame(fd: accepted, opcode: .ping, payload: Data("{\"p\":1}".utf8))
+                } else {
+                    let reply: [String: Any] = [
+                        "cmd": "SET_ACTIVITY",
+                        "evt": NSNull(),
+                        "nonce": json["nonce"] as? String ?? ""
+                    ]
+                    if let replyData = try? JSONSerialization.data(withJSONObject: reply) {
+                        sendFrame(fd: accepted, opcode: .frame, payload: replyData)
+                    }
+                }
+            } else if header.opcode == DiscordIPCOpcode.pong.rawValue {
+                let reply: [String: Any] = [
+                    "cmd": "SET_ACTIVITY",
+                    "evt": NSNull(),
+                    "nonce": "after-pong"
+                ]
+                if let replyData = try? JSONSerialization.data(withJSONObject: reply) {
+                    sendFrame(fd: accepted, opcode: .frame, payload: replyData)
+                }
+            }
+        }
+    }
+
+    private func sendFrame(fd: Int32, opcode: DiscordIPCOpcode, payload: Data) {
+        let frame = DiscordIPCFraming.encodeFrame(opcode: opcode, payload: payload)
+        frame.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = Darwin.send(fd, base, frame.count, 0)
+        }
+    }
+
+    private func readExact(fd: Int32, count: Int) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: count)
+        var total = 0
+        while total < count {
+            let n = buffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(fd, base.advanced(by: total), count - total, 0)
+            }
+            if n <= 0 { return nil }
+            total += n
+        }
+        return Data(buffer)
+    }
+}
+
+@MainActor
+final class DiscordRichPresenceTests: XCTestCase {
+    private let validAppID = "123456789012345678"
+    private var testDefaults: UserDefaults!
+    private var suiteName: String!
+    private var settings: AppSettings!
+    private var mockDetection: MockMusicDetection!
+    private var mockLastFM: MockLastFM!
+    private var mockListenBrainz: MockListenBrainz!
+    private var mockDiscord: MockDiscordRichPresence!
+    private var mockArtwork: MockAlbumArtworkService!
+    private var keychain: KeychainManager!
+    private var coordinator: ScrobbleCoordinator!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        suiteName = "test.newnet.discord.\(UUID().uuidString)"
+        testDefaults = UserDefaults(suiteName: suiteName)!
+        settings = AppSettings(defaults: testDefaults)
+        mockDetection = MockMusicDetection()
+        mockLastFM = MockLastFM()
+        mockListenBrainz = MockListenBrainz()
+        mockDiscord = MockDiscordRichPresence()
+        mockArtwork = MockAlbumArtworkService()
+
+        let tempVaultDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("NewNet-DiscordKeychain-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempVaultDir, withIntermediateDirectories: true)
+        keychain = KeychainManager(
+            service: "com.newnet.discord.test.\(UUID().uuidString)",
+            storageDirectory: tempVaultDir,
+            forceEncryptedFallback: true
+        )
+
+        coordinator = ScrobbleCoordinator(
+            settings: settings,
+            detectionService: mockDetection,
+            lastFMService: mockLastFM,
+            listenBrainzService: mockListenBrainz,
+            discordService: mockDiscord,
+            artworkService: mockArtwork,
+            keychain: keychain
+        )
+    }
+
+    override func tearDown() async throws {
+        testDefaults.removePersistentDomain(forName: suiteName)
+        try await super.tearDown()
+    }
+
+    func testApplicationIDValidation() {
+        XCTAssertTrue(DiscordIPCFraming.isValidApplicationID("12345678901234567"))
+        XCTAssertTrue(DiscordIPCFraming.isValidApplicationID("1234567890123456789012"))
+        XCTAssertTrue(DiscordIPCFraming.isValidApplicationID("  123456789012345678  "))
+        XCTAssertFalse(DiscordIPCFraming.isValidApplicationID(""))
+        XCTAssertFalse(DiscordIPCFraming.isValidApplicationID("12345"))
+        XCTAssertFalse(DiscordIPCFraming.isValidApplicationID("12345678901234567a"))
+        XCTAssertFalse(DiscordIPCFraming.isValidApplicationID("12345678901234567890123"))
+    }
+
+    func testCandidateSocketPathsDeduplicatesAndTrimsTrailingSlash() {
+        let paths = DiscordIPCFraming.candidateSocketPaths(environment: [
+            "TMPDIR": "/var/folders/test/T/"
+        ])
+        XCTAssertTrue(paths.contains("/var/folders/test/T/discord-ipc-0"))
+        XCTAssertTrue(paths.contains("/tmp/discord-ipc-9"))
+        XCTAssertEqual(Set(paths).count, paths.count)
+        XCTAssertEqual(paths.count, 20)
+
+        let tmpOnly = DiscordIPCFraming.candidateSocketPaths(environment: ["TMPDIR": "/tmp/"])
+        XCTAssertEqual(tmpOnly.count, 10)
+    }
+
+    func testFrameEncodeDecodeRoundTripAndPayloads() throws {
+        let payload = Data("{\"v\":1}".utf8)
+        let frame = DiscordIPCFraming.encodeFrame(opcode: .handshake, payload: payload)
+        XCTAssertEqual(frame.count, 8 + payload.count)
+        let decoded = DiscordIPCFraming.decodeHeader(frame.prefix(8))
+        XCTAssertEqual(decoded?.opcode, DiscordIPCOpcode.handshake.rawValue)
+        XCTAssertEqual(decoded?.length, UInt32(payload.count))
+
+        let track = TrackMetadata(
+            title: "A",
+            artist: String(repeating: "B", count: 140),
+            album: "Discovery",
+            duration: 240,
+            player: .spotify,
+            artworkURL: URL(string: "https://i.scdn.co/image/abc123")
+        )
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let presence = DiscordPresencePayload(track: track, position: 30, now: now)
+        XCTAssertEqual(presence.title, "A ")
+        XCTAssertEqual(presence.artist.count, 128)
+        XCTAssertTrue(presence.artist.hasSuffix("…"))
+        XCTAssertEqual(presence.startTimestamp, 1_699_999_970)
+        XCTAssertEqual(presence.endTimestamp, 1_700_000_210)
+        XCTAssertEqual(presence.artworkURL, "https://i.scdn.co/image/abc123")
+
+        let data = try DiscordIPCFraming.setActivityPayload(presence, pid: 42, nonce: "n1")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["cmd"] as? String, "SET_ACTIVITY")
+        XCTAssertEqual(json["nonce"] as? String, "n1")
+        let args = try XCTUnwrap(json["args"] as? [String: Any])
+        XCTAssertEqual(args["pid"] as? Int, 42)
+        let activity = try XCTUnwrap(args["activity"] as? [String: Any])
+        XCTAssertEqual(activity["type"] as? Int, 2)
+        XCTAssertEqual(activity["status_display_type"] as? Int, 2)
+        XCTAssertEqual(activity["name"] as? String, "Spotify")
+        let timestamps = try XCTUnwrap(activity["timestamps"] as? [String: Int])
+        XCTAssertEqual(timestamps["start"], 1_699_999_970)
+        XCTAssertEqual(timestamps["end"], 1_700_000_210)
+        let assets = try XCTUnwrap(activity["assets"] as? [String: String])
+        XCTAssertEqual(assets["large_image"], "https://i.scdn.co/image/abc123")
+        XCTAssertEqual(assets["large_text"], "Discovery")
+
+        let clearData = try DiscordIPCFraming.clearActivityPayload(pid: 42, nonce: "c1")
+        let clearJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: clearData) as? [String: Any])
+        let clearArgs = try XCTUnwrap(clearJSON["args"] as? [String: Any])
+        XCTAssertTrue(clearArgs["activity"] is NSNull)
+    }
+
+    func testPresenceArtworkRejectsNonHTTPS() {
+        let track = TrackMetadata(
+            title: "Song",
+            artist: "Artist",
+            duration: 180,
+            player: .spotify,
+            artworkURL: URL(string: "http://insecure.example.com/art.png")
+        )
+        let presence = DiscordPresencePayload(track: track, position: 0)
+        XCTAssertNil(presence.artworkURL)
+    }
+
+    func testPresenceDeduplicationAndSeekTolerance() {
+        let base = DiscordPresencePayload(
+            title: "Midnight City",
+            artist: "M83",
+            album: "Hurry Up",
+            playerName: "Apple Music",
+            startTimestamp: 1_700_000_000,
+            endTimestamp: 1_700_000_240,
+            artworkURL: nil
+        )
+        let minorDrift = DiscordPresencePayload(
+            title: "Midnight City",
+            artist: "M83",
+            album: "Hurry Up",
+            playerName: "Apple Music",
+            startTimestamp: 1_700_000_002,
+            endTimestamp: 1_700_000_242,
+            artworkURL: nil
+        )
+        let seeked = DiscordPresencePayload(
+            title: "Midnight City",
+            artist: "M83",
+            album: "Hurry Up",
+            playerName: "Apple Music",
+            startTimestamp: 1_700_000_020,
+            endTimestamp: 1_700_000_260,
+            artworkURL: nil
+        )
+        XCTAssertTrue(base.isEquivalent(to: minorDrift))
+        XCTAssertFalse(base.isEquivalent(to: seeked))
+    }
+
+    func testSettingsPersistenceDefaultsToDisabled() {
+        XCTAssertFalse(settings.isDiscordRichPresenceEnabled)
+        XCTAssertEqual(settings.discordApplicationID, "")
+
+        settings.discordApplicationID = "  \(validAppID)  "
+        settings.isDiscordRichPresenceEnabled = true
+
+        let reloaded = AppSettings(defaults: testDefaults)
+        XCTAssertTrue(reloaded.isDiscordRichPresenceEnabled)
+        XCTAssertEqual(reloaded.discordApplicationID, validAppID)
+    }
+
+    func testCoordinatorDisabledByDefaultDoesNotCallDiscord() async {
+        let track = TrackMetadata(title: "Track", artist: "Artist", duration: 200, player: .appleMusic)
+        mockDetection.stubbedResult = DetectionResult(track: track, state: .playing(position: 10), player: .appleMusic)
+        await coordinator.pollPlayback()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let updates = await mockDiscord.updateCalls.count
+        XCTAssertEqual(updates, 0)
+        XCTAssertEqual(coordinator.discordStatus, .disabled)
+    }
+
+    func testCoordinatorDeduplicatesSeekAndClearsOnPauseAndToggleOff() async {
+        settings.discordApplicationID = validAppID
+        settings.isDiscordRichPresenceEnabled = true
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let track = TrackMetadata(title: "Starboy", artist: "The Weeknd", album: "Starboy", duration: 230, player: .spotify)
+        let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Start playing -> updates Discord even without Last.fm / ListenBrainz connected
+        coordinator.syncDiscordPresence(track: track, state: .playing(position: 10), now: baseNow)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterStart = await mockDiscord.updateCalls.count
+        XCTAssertEqual(countAfterStart, 1)
+        XCTAssertEqual(coordinator.discordStatus, .connected)
+
+        // 2s later at position 12 (no drift) -> deduplicated
+        coordinator.syncDiscordPresence(track: track, state: .playing(position: 12), now: baseNow.addingTimeInterval(2))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterNoDrift = await mockDiscord.updateCalls.count
+        XCTAssertEqual(countAfterNoDrift, 1)
+
+        // Seek forward by 40s -> sends updated timestamp
+        coordinator.syncDiscordPresence(track: track, state: .playing(position: 52), now: baseNow.addingTimeInterval(4))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let countAfterSeek = await mockDiscord.updateCalls.count
+        XCTAssertEqual(countAfterSeek, 2)
+
+        // Pause -> clears once
+        coordinator.syncDiscordPresence(track: track, state: .paused(position: 52), now: baseNow.addingTimeInterval(6))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let clearsAfterPause = await mockDiscord.clearCallCount
+        XCTAssertEqual(clearsAfterPause, 1)
+
+        // Repeated pause -> does not spam clear
+        coordinator.syncDiscordPresence(track: track, state: .paused(position: 52), now: baseNow.addingTimeInterval(8))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let clearsAfterSecondPause = await mockDiscord.clearCallCount
+        XCTAssertEqual(clearsAfterSecondPause, 1)
+
+        // Toggle off -> disconnects and resets status
+        let disconnectsBeforeOff = await mockDiscord.disconnectCallCount
+        settings.isDiscordRichPresenceEnabled = false
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let disconnectsAfterOff = await mockDiscord.disconnectCallCount
+        XCTAssertGreaterThan(disconnectsAfterOff, disconnectsBeforeOff)
+        XCTAssertEqual(coordinator.discordStatus, .disabled)
+    }
+
+    func testLoopbackUnixSocketHandshakePingPongSetAndClear() async throws {
+        let server = try MockDiscordIPCServer()
+        defer { server.stop() }
+
+        let service = DiscordRichPresenceService(
+            socketPathsOverride: [server.socketPath],
+            minUpdateInterval: 0.0,
+            reconnectBackoff: 0.0
+        )
+        let track = TrackMetadata(
+            title: "Instant Crush",
+            artist: "Daft Punk",
+            album: "Random Access Memories",
+            duration: 337,
+            player: .appleMusic
+        )
+        let payload = DiscordPresencePayload(track: track, position: 15, now: Date(timeIntervalSince1970: 1_700_000_000))
+
+        let updateResult = await service.updateActivity(payload, applicationID: validAppID)
+        XCTAssertEqual(updateResult.status, .connected)
+        XCTAssertTrue(updateResult.didSend)
+
+        let clearStatus = await service.clearActivity(applicationID: validAppID)
+        XCTAssertEqual(clearStatus, .connected)
+
+        await service.disconnect()
+
+        let frames = server.receivedFrames
+        XCTAssertTrue(frames.contains { $0.opcode == DiscordIPCOpcode.handshake.rawValue })
+        XCTAssertTrue(frames.contains { $0.opcode == DiscordIPCOpcode.pong.rawValue })
+        let setFrames = frames.filter { $0.opcode == DiscordIPCOpcode.frame.rawValue && ($0.json["cmd"] as? String) == "SET_ACTIVITY" }
+        XCTAssertEqual(setFrames.count, 2)
+    }
+
+    func testThrottledUpdateIsNotMarkedSentAndRetriesOnNextSync() async {
+        settings.discordApplicationID = validAppID
+        settings.isDiscordRichPresenceEnabled = true
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let trackA = TrackMetadata(title: "Track A", artist: "Artist A", duration: 200, player: .appleMusic)
+        let trackB = TrackMetadata(title: "Track B", artist: "Artist B", duration: 200, player: .appleMusic)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Track A sends normally
+        coordinator.syncDiscordPresence(track: trackA, state: .playing(position: 0), now: now)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Track B is throttled (didSend == false)
+        await mockDiscord.setDidSend(false)
+        coordinator.syncDiscordPresence(track: trackB, state: .playing(position: 0), now: now.addingTimeInterval(0.2))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Next poll for Track B must retry because previous attempt was throttled (not sent).
+        await mockDiscord.setDidSend(true)
+        coordinator.syncDiscordPresence(track: trackB, state: .playing(position: 2), now: now.addingTimeInterval(2.2))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let callCount = await mockDiscord.updateCalls.count
+        XCTAssertEqual(callCount, 3)
+
+        // Once sent, identical Track B poll is deduplicated.
+        coordinator.syncDiscordPresence(track: trackB, state: .playing(position: 4), now: now.addingTimeInterval(4.2))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let finalCallCount = await mockDiscord.updateCalls.count
+        XCTAssertEqual(finalCallCount, 3)
+    }
+
+    func testServiceThrottleReturnsDidSendFalse() async throws {
+        let server = try MockDiscordIPCServer()
+        defer { server.stop() }
+
+        let service = DiscordRichPresenceService(
+            socketPathsOverride: [server.socketPath],
+            minUpdateInterval: 5.0,
+            reconnectBackoff: 0.0
+        )
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = DiscordPresencePayload(
+            track: TrackMetadata(title: "One", artist: "Artist", duration: 180, player: .appleMusic),
+            position: 0,
+            now: now
+        )
+        let second = DiscordPresencePayload(
+            track: TrackMetadata(title: "Two", artist: "Artist", duration: 180, player: .appleMusic),
+            position: 0,
+            now: now
+        )
+
+        let r1 = await service.updateActivity(first, applicationID: validAppID)
+        XCTAssertEqual(r1, DiscordIPCUpdateResult(status: .connected, didSend: true))
+
+        let r2 = await service.updateActivity(second, applicationID: validAppID)
+        XCTAssertEqual(r2, DiscordIPCUpdateResult(status: .connected, didSend: false))
+
+        service.disconnectSynchronously()
+    }
+
+    func testAlbumArtworkURLUpgradeAndMatching() {
+        let upgraded = AlbumArtworkMatcher.upgradedArtworkURL(
+            from: "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/0b/ae/ae/cover/100x100bb.jpg"
+        )
+        XCTAssertEqual(
+            upgraded?.absoluteString,
+            "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/0b/ae/ae/cover/600x600bb.jpg"
+        )
+        XCTAssertNil(AlbumArtworkMatcher.upgradedArtworkURL(from: "http://example.com/100x100bb.jpg"))
+
+        let track = TrackMetadata(
+            title: "O Vasumathi",
+            artist: "Yazin Nizar & RiTA",
+            album: "Bharat Ane Nenu",
+            duration: 274,
+            player: .appleMusic
+        )
+        let wrong = ITunesTrackResult(
+            trackName: "Completely Different",
+            artistName: "Someone Else",
+            collectionName: "Other",
+            artworkUrl100: "https://is1-ssl.mzstatic.com/wrong/100x100bb.jpg"
+        )
+        let exact = ITunesTrackResult(
+            trackName: "O Vasumathi",
+            artistName: "Yazin Nizar & RiTA",
+            collectionName: "Bharat Ane Nenu (Original Motion Picture Soundtrack)",
+            artworkUrl100: "https://is1-ssl.mzstatic.com/right/100x100bb.jpg"
+        )
+        XCTAssertNil(AlbumArtworkMatcher.selectBestMatch(from: [wrong], for: track))
+        XCTAssertEqual(
+            AlbumArtworkMatcher.selectBestMatch(from: [wrong, exact], for: track)?.artworkUrl100,
+            exact.artworkUrl100
+        )
+    }
+
+    func testCoordinatorResolvesAndPreservesAppleMusicArtworkForDiscord() async throws {
+        let artURL = URL(string: "https://is1-ssl.mzstatic.com/image/thumb/test/600x600bb.jpg")!
+        await mockArtwork.setResult(
+            AlbumArtworkResult(
+                artworkURL: artURL,
+                imageData: nil,
+                primaryColor: ArtworkRGB(red: 0.9, green: 0.3, blue: 0.2),
+                secondaryColor: ArtworkRGB(red: 0.2, green: 0.4, blue: 0.9)
+            )
+        )
+
+        settings.discordApplicationID = validAppID
+        settings.isDiscordRichPresenceEnabled = true
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let appleMusicTrack = TrackMetadata(
+            title: "O Vasumathi",
+            artist: "Yazin Nizar & RiTA",
+            album: "Bharat Ane Nenu",
+            duration: 274,
+            player: .appleMusic,
+            artworkURL: nil
+        )
+        mockDetection.stubbedResult = DetectionResult(
+            track: appleMusicTrack,
+            state: .playing(position: 10),
+            player: .appleMusic
+        )
+        await coordinator.pollPlayback()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(coordinator.currentTrackArtworkURL, artURL)
+        XCTAssertEqual(coordinator.currentTrack?.artworkURL, artURL)
+        XCTAssertEqual(coordinator.currentTrackPrimaryColor, ArtworkRGB(red: 0.9, green: 0.3, blue: 0.2))
+
+        // Second poll where AppleScript again returns artworkURL: nil must PRESERVE resolved artworkURL
+        mockDetection.stubbedResult = DetectionResult(
+            track: appleMusicTrack,
+            state: .playing(position: 12),
+            player: .appleMusic
+        )
+        await coordinator.pollPlayback()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(coordinator.currentTrackArtworkURL, artURL)
+        let lastSent = await mockDiscord.updateCalls.last
+        XCTAssertEqual(lastSent?.payload.artworkURL, artURL.absoluteString)
+    }
+}
+
+// MARK: - Screenshot Auto-Copy Tests
+
+@MainActor
+final class ScreenshotClipboardTests: XCTestCase {
+    private var tempDir: URL!
+    private var testDefaults: UserDefaults!
+    private var suiteName: String!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("NewNet-ScreenshotTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        suiteName = "test.newnet.screenshot.\(UUID().uuidString)"
+        testDefaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() async throws {
+        testDefaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempDir)
+        try await super.tearDown()
+    }
+
+    private func writeSamplePNG(to url: URL) throws {
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 32,
+            pixelsHigh: 32,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let pngData = rep.representation(using: .png, properties: [:])!
+        try pngData.write(to: url)
+    }
+
+    func testScreenshotDirectoryResolutionAndMatching() {
+        let fakeHome = tempDir.appendingPathComponent("Home", isDirectory: true)
+        let customDir = tempDir.appendingPathComponent("CustomShots", isDirectory: true)
+        try? FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+
+        XCTAssertEqual(
+            ScreenshotFileMatcher.resolveScreenshotDirectory(defaults: testDefaults, homeDirectory: fakeHome),
+            fakeHome.appendingPathComponent("Desktop", isDirectory: true)
+        )
+
+        testDefaults.set(customDir.path, forKey: "location")
+        XCTAssertEqual(
+            ScreenshotFileMatcher.resolveScreenshotDirectory(defaults: testDefaults, homeDirectory: fakeHome),
+            customDir
+        )
+
+        XCTAssertTrue(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent("Screenshot 2026-12-23 at 11.45.00 AM.png")))
+        XCTAssertTrue(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent("Screen Shot 2026-12-23.png")))
+        XCTAssertTrue(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent("MyCap_1.jpg"), customPrefix: "MyCap"))
+        XCTAssertFalse(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent(".Screenshot 2026-12-23.png")))
+        XCTAssertFalse(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent("vacation.png")))
+        XCTAssertFalse(ScreenshotFileMatcher.isLikelyScreenshot(url: customDir.appendingPathComponent("Screenshot notes.txt")))
+    }
+
+    func testNewScreenshotIsRecordedAndCopiedWithoutDuplication() throws {
+        // Pre-existing screenshot must be ignored on start.
+        let existingURL = tempDir.appendingPathComponent("Screenshot 2026-12-20 at 09.00.00 AM.png")
+        try writeSamplePNG(to: existingURL)
+
+        let pasteboard = NSPasteboard.withUniqueName()
+        let storageURL = tempDir.appendingPathComponent("clipboard.json")
+        let history = ClipboardHistoryService(
+            pasteboard: pasteboard,
+            storageURL: storageURL,
+            startMonitoringImmediately: false
+        )
+
+        let monitor = ScreenshotClipboardMonitor(watchedDirectoryURL: tempDir) { url, image in
+            history.recordScreenshot(from: url, image: image)
+        }
+        monitor.start()
+        defer { monitor.stop() }
+
+        // Add a non-screenshot image and a real new screenshot.
+        let randomPhotoURL = tempDir.appendingPathComponent("random_photo.png")
+        try writeSamplePNG(to: randomPhotoURL)
+        let newShotURL = tempDir.appendingPathComponent("Screenshot 2026-12-23 at 11.46.00 AM.png")
+        try writeSamplePNG(to: newShotURL)
+
+        monitor.scanNow()
+
+        XCTAssertEqual(history.items.count, 1)
+        XCTAssertEqual(history.items.first?.kind, .image)
+        XCTAssertEqual(history.items.first?.text, "Screenshot 2026-12-23 at 11.46.00 AM.png")
+        XCTAssertEqual(history.items.first?.filePaths?.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }, [newShotURL.resolvingSymlinksInPath().path])
+        XCTAssertNotNil(history.items.first?.imageThumbnailData)
+
+        // System pasteboard must contain a single clean PNG+TIFF image item (no conflicting fileURL item).
+        XCTAssertEqual(pasteboard.pasteboardItems?.count, 1)
+        let pngData = try XCTUnwrap(pasteboard.data(forType: .png))
+        XCTAssertEqual(Array(pngData.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+        XCTAssertNotNil(pasteboard.data(forType: .tiff))
+        XCTAssertNil(pasteboard.data(forType: .fileURL))
+        XCTAssertNotNil(NSImage(pasteboard: pasteboard))
+        history.pollPasteboard()
+        XCTAssertEqual(history.items.count, 1)
+
+        // Copying from history must also emit a single valid full-resolution PNG+TIFF item.
+        if let saved = history.items.first {
+            history.copyToPasteboard(saved)
+            XCTAssertEqual(pasteboard.pasteboardItems?.count, 1)
+            let copiedPNG = try XCTUnwrap(pasteboard.data(forType: .png))
+            XCTAssertEqual(Array(copiedPNG.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+            XCTAssertNil(pasteboard.data(forType: .fileURL))
+        }
+
+        // Re-scanning the same directory must NOT duplicate it either.
+        monitor.scanNow()
+        XCTAssertEqual(history.items.count, 1)
+    }
+
+    func testAutoCopyScreenshotsSettingDefaultsTrueAndPersists() {
+        let settings = AppSettings(defaults: testDefaults)
+        XCTAssertTrue(settings.autoCopyScreenshotsToClipboard)
+
+        settings.autoCopyScreenshotsToClipboard = false
+        let reloaded = AppSettings(defaults: testDefaults)
+        XCTAssertFalse(reloaded.autoCopyScreenshotsToClipboard)
     }
 }
 

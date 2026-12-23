@@ -550,3 +550,10 @@ A UI task is complete only when:
   - `emil-design-eng`
   - `apple-design`
   - `review-animations`
+
+# User Design & Delivery Preferences (Always Follow)
+
+- **Minimal Settings UI — no unwanted text:** Do not display explanatory paragraphs, marketing copy, or filler helper text in Settings screens. Keep titles, labels, and status text concise; show errors only when an error actually occurs.
+- **Hide saved IDs and credentials in Settings:** Once an Application ID, API key, token, or similar identifier is saved, do not keep its raw value or input field visible on the Settings screen. Collapse it to a compact status row with action buttons (e.g., `Change`, `Retry` only when disconnected/errored). Always apply `.labelsHidden()` to inline `TextField` / `SecureField` inputs inside grouped `Form` containers so macOS does not render a duplicate stacked label above the field.
+- **Integrate status symbols into primary cards:** Prefer compact status symbols (with tooltips and VoiceOver labels) inside the relevant player/dashboard card rather than stacking separate status cards underneath.
+- **Always create an installable test build:** After every change—even when the user does not explicitly ask for one—build and verify a standalone Release test build/DMG under `build/` (without overwriting `/Applications/NewNet.app` or `build/NewNet.dmg`) so the user can install and test locally right away.

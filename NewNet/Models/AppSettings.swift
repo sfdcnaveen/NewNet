@@ -93,10 +93,13 @@ final class AppSettings: ObservableObject {
         static let isListenBrainzEnabled = "settings.isListenBrainzEnabled"
         static let lastFMUsername = "settings.lastFMUsername"
         static let listenBrainzUsername = "settings.listenBrainzUsername"
+        static let isDiscordRichPresenceEnabled = "settings.isDiscordRichPresenceEnabled"
+        static let discordApplicationID = "settings.discordApplicationID"
         static let keepAwakeDurationMinutes = "settings.keepAwakeDurationMinutes"
         static let keepAwakePreventDisplaySleep = "settings.keepAwakePreventDisplaySleep"
         static let clipboardHistoryEnabled = "settings.clipboardHistoryEnabled"
         static let clipboardHistoryLimit = "settings.clipboardHistoryLimit"
+        static let autoCopyScreenshotsToClipboard = "settings.autoCopyScreenshotsToClipboard"
         static let scrollInversionEnabled = "settings.scrollInversionEnabled"
         static let scrollInvertVertical = "settings.scrollInvertVertical"
         static let scrollInvertHorizontal = "settings.scrollInvertHorizontal"
@@ -266,6 +269,23 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var isDiscordRichPresenceEnabled: Bool {
+        didSet {
+            defaults.set(isDiscordRichPresenceEnabled, forKey: Keys.isDiscordRichPresenceEnabled)
+        }
+    }
+
+    @Published var discordApplicationID: String {
+        didSet {
+            let trimmed = discordApplicationID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if discordApplicationID != trimmed {
+                discordApplicationID = trimmed
+                return
+            }
+            defaults.set(trimmed, forKey: Keys.discordApplicationID)
+        }
+    }
+
     @Published var keepAwakeDurationMinutes: Int {
         didSet {
             defaults.set(keepAwakeDurationMinutes, forKey: Keys.keepAwakeDurationMinutes)
@@ -292,6 +312,12 @@ final class AppSettings: ObservableObject {
                 return
             }
             defaults.set(clamped, forKey: Keys.clipboardHistoryLimit)
+        }
+    }
+
+    @Published var autoCopyScreenshotsToClipboard: Bool {
+        didSet {
+            defaults.set(autoCopyScreenshotsToClipboard, forKey: Keys.autoCopyScreenshotsToClipboard)
         }
     }
 
@@ -422,10 +448,14 @@ final class AppSettings: ObservableObject {
         isListenBrainzEnabled = defaults.bool(forKey: Keys.isListenBrainzEnabled)
         lastFMUsername = defaults.string(forKey: Keys.lastFMUsername) ?? ""
         listenBrainzUsername = defaults.string(forKey: Keys.listenBrainzUsername) ?? ""
+        isDiscordRichPresenceEnabled = defaults.bool(forKey: Keys.isDiscordRichPresenceEnabled)
+        discordApplicationID = (defaults.string(forKey: Keys.discordApplicationID) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         keepAwakeDurationMinutes = defaults.object(forKey: Keys.keepAwakeDurationMinutes) as? Int ?? 0
         keepAwakePreventDisplaySleep = defaults.bool(forKey: Keys.keepAwakePreventDisplaySleep)
         clipboardHistoryEnabled = defaults.object(forKey: Keys.clipboardHistoryEnabled) as? Bool ?? true
         clipboardHistoryLimit = defaults.object(forKey: Keys.clipboardHistoryLimit) as? Int ?? 50
+        autoCopyScreenshotsToClipboard = defaults.object(forKey: Keys.autoCopyScreenshotsToClipboard) as? Bool ?? true
         scrollInversionEnabled = defaults.bool(forKey: Keys.scrollInversionEnabled)
         scrollInvertVertical = defaults.object(forKey: Keys.scrollInvertVertical) as? Bool ?? true
         scrollInvertHorizontal = defaults.bool(forKey: Keys.scrollInvertHorizontal)

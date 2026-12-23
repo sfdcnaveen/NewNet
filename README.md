@@ -54,7 +54,7 @@ Take a quick look at NewNet showing live internet speeds, testing Wi-Fi speed, t
 | **Video & Music Saver** | Paste a link to save videos, MP3 songs, or funny GIFs to your Mac |
 | **Song Cutter & Ringtones** | Cut out your favorite part of a song or make your own iPhone ringtone |
 | **Helpful Mac Tools** | Stop your Mac from sleeping, view things you copied, move files faster, and truly close apps |
-| **Music Tracker** | See what song is playing and save your music history automatically |
+| **Music Tracker & Discord** | See album art, save music history, and show what's playing on Discord |
 | **Internet Speed Watcher** | Watch your internet speed live in the top bar and test how fast your Wi-Fi is |
 
 ---
@@ -80,16 +80,18 @@ Take a quick look at NewNet showing live internet speeds, testing Wi-Fi speed, t
 
 ### 🛠 Helpful Mac Tools
 - **☕️ Keep Awake:** Keep your Mac from falling asleep during big downloads or movies. Add quick timers (15m, 30m, 1h, or 2h), keep it awake even when the laptop lid is closed, and automatically stop if battery goes below 10%.
-- **📋 Clipboard History:** Never lose something you copied! Find old text, links, pictures, and files you copied earlier, search them fast, and pin your favorites.
+- **📋 Clipboard History & Auto-Copy Screenshots:** Never lose something you copied! Find old text, links, pictures, and files you copied earlier, search them fast, and pin your favorites. New macOS screenshots are automatically captured and copied as crisp PNG images ready to paste (`⌘V`) in any app.
 - **🖱 Better Mouse Wheel:** Flip the scroll wheel direction only for your plug-in mouse while keeping your laptop trackpad scrolling natural.
 - **✂️ Cut & Paste Files in Finder:** Move files and folders around in Finder using **Command + X** and **Command + V**, just like moving words in a note.
 - **🛑 Quit on Close:** Normally on a Mac, clicking the red close button leaves apps running hidden in the background. Turn this on and clicking **Close** completely quits the app right away (while keeping Finder safe and open).
 
 ---
 
-### 🎵 Music Tracker & Controls
-- **Save Your Listening History:** Connect **Last.fm** or **ListenBrainz** once to automatically keep track of every song you play in **Apple Music** and **Spotify**—and stay signed in safely even when you update NewNet.
-- **Quick Music Controls:** See what song is playing, play or pause, and jump tracks right from NewNet.
+### 🎵 Music Tracker, Album Art & Discord Rich Presence
+- **Redesigned Now Playing Card:** See your current **Apple Music** or **Spotify** track with crisp high-res album art, a subtle cover-matched glow, quick play/pause/skip controls, and a clean progress bar.
+- **Discord Rich Presence:** Show what you are listening to—with song title, artist, album art, and live progress—on your Discord profile using a lightweight local connection to the open Discord desktop app (no heavy SDK or extra login required).
+- **Save Your Listening History:** Connect **Last.fm** or **ListenBrainz** once to automatically track every song you play—and stay signed in safely even when you update NewNet.
+- **At-a-Glance Brand Icons:** Compact **Last.fm**, **ListenBrainz (MetaBrainz)**, and **Discord** icons sit right inside the player card—outlined while waiting and filled once scrobbled or active on Discord.
 
 ---
 
@@ -121,6 +123,7 @@ Take a quick look at NewNet showing live internet speeds, testing Wi-Fi speed, t
 - **Microphone:** Only asked if you turn on **Talk Instead of Typing (Speech-to-Text)**.
 - **Accessibility:** Only asked so NewNet can hear the **Fn** key, type your words, save **Clipboard History**, run **Cut & Paste in Finder**, flip mouse scrolling, and **Quit on Close**.
 - **Automation:** Only asked if you connect **Music Tracker** so NewNet can check which song is playing and pause/resume music while you talk.
+- **Files & Folders (Desktop):** Only asked if **Auto-copy screenshots** is enabled so NewNet can detect newly saved screenshots and copy them straight to your clipboard.
 
 </details>
 

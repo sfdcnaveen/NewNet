@@ -6,6 +6,7 @@ import Foundation
 final class UtilitiesCoordinator: ObservableObject {
     let keepAwake: KeepAwakeService
     let clipboardHistory: ClipboardHistoryService
+    let screenshotMonitor: ScreenshotClipboardMonitor
     let quitOnClose: QuitOnCloseService
     let scrollInverter: ScrollInverterService
     let finderCutPaste: FinderCutPasteService
@@ -17,13 +18,22 @@ final class UtilitiesCoordinator: ObservableObject {
     init(settings: AppSettings, clipboardStorageURL: URL? = nil) {
         self.settings = settings
         self.keepAwake = KeepAwakeService()
-        self.clipboardHistory = ClipboardHistoryService(storageURL: clipboardStorageURL)
+        let history = ClipboardHistoryService(storageURL: clipboardStorageURL)
+        self.clipboardHistory = history
+        self.screenshotMonitor = ScreenshotClipboardMonitor { [weak history] url, image in
+            history?.recordScreenshot(from: url, image: image)
+        }
         self.quitOnClose = QuitOnCloseService()
         self.scrollInverter = ScrollInverterService()
         self.finderCutPaste = FinderCutPasteService()
         self.speechTranscription = SpeechTranscriptionService(settings: settings)
 
         bindSettings()
+
+        let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
+        if !isTesting {
+            updateScreenshotMonitoringState()
+        }
     }
 
     private func bindSettings() {
@@ -45,5 +55,32 @@ final class UtilitiesCoordinator: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Screenshot auto-copy to clipboard
+        settings.$autoCopyScreenshotsToClipboard
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateScreenshotMonitoringState()
+            }
+            .store(in: &cancellables)
+
+        settings.$clipboardHistoryEnabled
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateScreenshotMonitoringState()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateScreenshotMonitoringState() {
+        if settings.autoCopyScreenshotsToClipboard && settings.clipboardHistoryEnabled {
+            screenshotMonitor.start()
+        } else {
+            screenshotMonitor.stop()
+        }
     }
 }

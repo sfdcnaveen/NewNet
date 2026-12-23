@@ -179,8 +179,8 @@ struct ClipboardHistoryView: View {
                     }
                 } label: {
                     Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                        .font(.system(size: 10))
-                        .foregroundStyle(item.isPinned ? .orange : .secondary)
+                        .font(.system(size: 10, weight: item.isPinned ? .semibold : .medium))
+                        .foregroundStyle(item.isPinned ? .orange : .primary)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
@@ -215,8 +215,8 @@ struct ClipboardHistoryView: View {
                     }
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.primary)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(isCircular: true))
