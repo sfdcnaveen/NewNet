@@ -11,13 +11,27 @@ final class ScrobbleCoordinator: ObservableObject {
 
     @Published private(set) var lastFMStatus: ProviderConnectionStatus = .disconnected
     @Published private(set) var listenBrainzStatus: ProviderConnectionStatus = .disconnected
+    @Published private(set) var discordStatus: DiscordIPCStatus = .disabled
+    @Published private(set) var currentTrackLastFMScrobbled = false
+    @Published private(set) var currentTrackListenBrainzScrobbled = false
+    @Published private(set) var currentTrackLastFMFailed = false
+    @Published private(set) var currentTrackListenBrainzFailed = false
+    @Published private(set) var isDiscordActivityActive = false
+    @Published private(set) var currentTrackArtworkURL: URL?
+    @Published private(set) var currentTrackArtworkImage: NSImage?
+    @Published private(set) var currentTrackPrimaryColor: ArtworkRGB?
+    @Published private(set) var currentTrackSecondaryColor: ArtworkRGB?
 
     private let settings: AppSettings
     private let detectionService: MusicDetectionServiceProtocol
     private let lastFMService: LastFMServiceProtocol
     private let listenBrainzService: ListenBrainzServiceProtocol
+    private let discordService: DiscordRichPresenceServiceProtocol
+    private let artworkService: AlbumArtworkServiceProtocol
     private let keychain: KeychainManager
 
+    private var cancellables: Set<AnyCancellable> = []
+    private var artworkLookupTask: Task<Void, Never>?
     private var pollTimer: Timer?
     private var isPolling = false
     private var hasScrobbledCurrentTrack = false
@@ -28,6 +42,8 @@ final class ScrobbleCoordinator: ObservableObject {
     private var lastPollDate: Date?
     private var lastObservedPosition: TimeInterval = 0
     private var hasSubmittedNowPlaying = false
+    private var lastDiscordPayload: DiscordPresencePayload?
+    private var isSyncingDiscord = false
 
     // Keychain keys
     static let keyLastFMSessionKey = "scrobble.lastfm.sessionKey"
@@ -42,25 +58,37 @@ final class ScrobbleCoordinator: ObservableObject {
         detectionService: MusicDetectionServiceProtocol? = nil,
         lastFMService: LastFMServiceProtocol = LastFMService.shared,
         listenBrainzService: ListenBrainzServiceProtocol = ListenBrainzService.shared,
+        discordService: DiscordRichPresenceServiceProtocol = DiscordRichPresenceService(),
+        artworkService: AlbumArtworkServiceProtocol = AlbumArtworkService.shared,
         keychain: KeychainManager = .shared
     ) {
         self.settings = settings
         self.detectionService = detectionService ?? MusicDetectionService()
         self.lastFMService = lastFMService
         self.listenBrainzService = listenBrainzService
+        self.discordService = discordService
+        self.artworkService = artworkService
         self.keychain = keychain
+
+        observeDiscordSettings()
 
         Task { [weak self] in
             await self?.restoreProviderSessions()
         }
         let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil
         if !isTesting {
+            NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+                .sink { [weak self] _ in
+                    self?.discordService.disconnectSynchronously()
+                }
+                .store(in: &cancellables)
             startPolling()
         }
     }
 
     isolated deinit {
         pollTimer?.invalidate()
+        artworkLookupTask?.cancel()
     }
 
     func startPolling() {
@@ -90,18 +118,22 @@ final class ScrobbleCoordinator: ObservableObject {
                 playbackState = .stopped
                 submissionStatus = .idle
                 resetTrackSession()
+                clearResolvedArtwork()
             }
+            syncDiscordPresence(track: nil, state: .stopped, now: now)
             return
         }
 
         let isSameTrack = detectedTrack.isSameTrack(as: currentTrack)
         if !isSameTrack {
             // New track detected
+            clearResolvedArtwork()
             currentTrack = detectedTrack
             playbackState = result.state
             resetTrackSession()
             trackStartedAt = now
             lastObservedPosition = result.state.position
+            resolveArtworkIfNeeded(for: detectedTrack)
 
             if result.state.isPlaying {
                 submissionStatus = .detected
@@ -109,11 +141,13 @@ final class ScrobbleCoordinator: ObservableObject {
             } else {
                 submissionStatus = .idle
             }
+            syncDiscordPresence(track: detectedTrack, state: result.state, now: now)
             return
         }
 
-        // Same track continuing
-        currentTrack = detectedTrack
+        // Same track continuing: preserve resolved artworkURL (e.g., Apple Music iTunes lookup)
+        let effectiveTrack = trackWithResolvedArtwork(detectedTrack)
+        currentTrack = effectiveTrack
         playbackState = result.state
 
         let currentPos = result.state.position
@@ -122,6 +156,10 @@ final class ScrobbleCoordinator: ObservableObject {
         if currentPos < 5.0 && lastObservedPosition > 20.0 {
             hasScrobbledCurrentTrack = false
             hasAttemptedScrobble = false
+            currentTrackLastFMScrobbled = false
+            currentTrackListenBrainzScrobbled = false
+            currentTrackLastFMFailed = false
+            currentTrackListenBrainzFailed = false
             accumulatedPlayTime = currentPos
             trackStartedAt = now
         }
@@ -129,8 +167,11 @@ final class ScrobbleCoordinator: ObservableObject {
         guard result.state.isPlaying else {
             // Paused
             lastObservedPosition = currentPos
+            syncDiscordPresence(track: effectiveTrack, state: result.state, now: now)
             return
         }
+
+        syncDiscordPresence(track: effectiveTrack, state: result.state, now: now)
 
         if !hasSubmittedNowPlaying {
             submitNowPlaying(for: detectedTrack)
@@ -178,6 +219,10 @@ final class ScrobbleCoordinator: ObservableObject {
         hasScrobbledCurrentTrack = false
         hasAttemptedScrobble = false
         hasSubmittedNowPlaying = false
+        currentTrackLastFMScrobbled = false
+        currentTrackListenBrainzScrobbled = false
+        currentTrackLastFMFailed = false
+        currentTrackListenBrainzFailed = false
         accumulatedPlayTime = 0
         lastObservedPosition = 0
     }
@@ -295,7 +340,12 @@ final class ScrobbleCoordinator: ObservableObject {
 
                 guard self.currentTrack?.isSameTrack(as: track) == true else { return }
 
-                // Check overall status
+                // Check overall & per-provider status
+                self.currentTrackLastFMScrobbled = (lastFMResult?.success == true)
+                self.currentTrackListenBrainzScrobbled = (listenBrainzResult?.success == true)
+                self.currentTrackLastFMFailed = (lastFMResult?.success == false)
+                self.currentTrackListenBrainzFailed = (listenBrainzResult?.success == false)
+
                 let hasFailure = (lastFMResult?.success == false) || (listenBrainzResult?.success == false)
                 let hasSuccess = (lastFMResult?.success == true) || (listenBrainzResult?.success == true)
 
@@ -467,6 +517,211 @@ final class ScrobbleCoordinator: ObservableObject {
         settings.listenBrainzUsername = ""
         settings.isListenBrainzEnabled = false
         listenBrainzStatus = .disconnected
+    }
+
+    // MARK: - Album Artwork Resolution
+
+    private func clearResolvedArtwork() {
+        artworkLookupTask?.cancel()
+        artworkLookupTask = nil
+        currentTrackArtworkURL = nil
+        currentTrackArtworkImage = nil
+        currentTrackPrimaryColor = nil
+        currentTrackSecondaryColor = nil
+    }
+
+    private func trackWithResolvedArtwork(_ track: TrackMetadata) -> TrackMetadata {
+        guard track.artworkURL == nil, let resolvedURL = currentTrackArtworkURL else {
+            return track
+        }
+        return TrackMetadata(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            albumArtist: track.albumArtist,
+            duration: track.duration,
+            player: track.player,
+            artworkData: track.artworkData,
+            artworkURL: resolvedURL
+        )
+    }
+
+    private func resolveArtworkIfNeeded(for track: TrackMetadata) {
+        artworkLookupTask?.cancel()
+        let service = self.artworkService
+        artworkLookupTask = Task { [weak self] in
+            let result = await service.resolveArtwork(for: track)
+            guard !Task.isCancelled, let self else { return }
+            guard let active = self.currentTrack, active.isSameTrack(as: track) else { return }
+
+            let effectiveURL = active.artworkURL ?? result.artworkURL
+            self.currentTrackArtworkURL = effectiveURL
+            if let data = result.imageData, let image = NSImage(data: data) {
+                self.currentTrackArtworkImage = image
+            }
+            self.currentTrackPrimaryColor = result.primaryColor
+            self.currentTrackSecondaryColor = result.secondaryColor
+
+            if effectiveURL != nil {
+                let updatedTrack = self.trackWithResolvedArtwork(active)
+                self.currentTrack = updatedTrack
+                if self.playbackState.isPlaying {
+                    self.syncDiscordPresence(track: updatedTrack, state: self.playbackState, now: Date())
+                }
+            }
+        }
+    }
+
+    // MARK: - Discord Rich Presence
+
+    func refreshDiscordPresence() {
+        lastDiscordPayload = nil
+        isDiscordActivityActive = false
+        guard settings.isDiscordRichPresenceEnabled else {
+            discordStatus = .disabled
+            Task { [weak self] in
+                await self?.discordService.disconnect()
+            }
+            return
+        }
+
+        let appID = settings.discordApplicationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DiscordIPCFraming.isValidApplicationID(appID) else {
+            discordStatus = .needsApplicationID
+            Task { [weak self] in
+                await self?.discordService.disconnect()
+            }
+            return
+        }
+
+        let track = currentTrack
+        let state = playbackState
+        Task { [weak self] in
+            guard let self else { return }
+            await self.discordService.disconnect()
+            guard self.settings.isDiscordRichPresenceEnabled else {
+                self.discordStatus = .disabled
+                return
+            }
+            if let track, state.isPlaying {
+                self.syncDiscordPresence(track: track, state: state, now: Date(), force: true)
+            } else {
+                self.discordStatus = .waitingForDiscord
+            }
+        }
+    }
+
+    private func observeDiscordSettings() {
+        settings.$isDiscordRichPresenceEnabled
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                if !enabled {
+                    self.lastDiscordPayload = nil
+                    self.isDiscordActivityActive = false
+                    self.discordStatus = .disabled
+                    Task { [weak self] in
+                        await self?.discordService.disconnect()
+                    }
+                } else {
+                    self.refreshDiscordPresence()
+                }
+            }
+            .store(in: &cancellables)
+
+        settings.$discordApplicationID
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.settings.isDiscordRichPresenceEnabled else { return }
+                self.refreshDiscordPresence()
+            }
+            .store(in: &cancellables)
+
+        updateInitialDiscordStatus()
+    }
+
+    private func updateInitialDiscordStatus() {
+        if !settings.isDiscordRichPresenceEnabled {
+            discordStatus = .disabled
+        } else if !DiscordIPCFraming.isValidApplicationID(settings.discordApplicationID) {
+            discordStatus = .needsApplicationID
+        } else {
+            discordStatus = .waitingForDiscord
+        }
+    }
+
+    func syncDiscordPresence(
+        track: TrackMetadata?,
+        state: PlaybackState,
+        now: Date = Date(),
+        force: Bool = false
+    ) {
+        guard settings.isDiscordRichPresenceEnabled else {
+            if discordStatus != .disabled {
+                discordStatus = .disabled
+            }
+            return
+        }
+
+        let appID = settings.discordApplicationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard DiscordIPCFraming.isValidApplicationID(appID) else {
+            discordStatus = .needsApplicationID
+            return
+        }
+
+        guard !isSyncingDiscord else { return }
+
+        if let track, state.isPlaying {
+            let payload = DiscordPresencePayload(track: track, position: state.position, now: now)
+            if !force,
+               isDiscordActivityActive,
+               discordStatus.isConnected,
+               payload.isEquivalent(to: lastDiscordPayload) {
+                return
+            }
+
+            isSyncingDiscord = true
+            Task { [weak self] in
+                guard let self else { return }
+                let result = await self.discordService.updateActivity(payload, applicationID: appID)
+                self.isSyncingDiscord = false
+                guard self.settings.isDiscordRichPresenceEnabled else {
+                    self.discordStatus = .disabled
+                    return
+                }
+                self.discordStatus = result.status
+                if result.status.isConnected {
+                    if result.didSend {
+                        self.lastDiscordPayload = payload
+                        self.isDiscordActivityActive = true
+                    }
+                } else {
+                    self.isDiscordActivityActive = false
+                }
+            }
+        } else {
+            // Track stopped or paused: clear once if active, or opportunistically reflect waiting state.
+            guard force || isDiscordActivityActive || discordStatus == .needsApplicationID else {
+                return
+            }
+            isSyncingDiscord = true
+            Task { [weak self] in
+                guard let self else { return }
+                let status = await self.discordService.clearActivity(applicationID: appID)
+                self.isSyncingDiscord = false
+                guard self.settings.isDiscordRichPresenceEnabled else {
+                    self.discordStatus = .disabled
+                    return
+                }
+                self.discordStatus = status
+                self.lastDiscordPayload = nil
+                self.isDiscordActivityActive = false
+            }
+        }
     }
 
     // MARK: - Persistence Restoration

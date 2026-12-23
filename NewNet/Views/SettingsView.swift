@@ -29,6 +29,9 @@ struct SettingsView: View {
     @State private var inputListenBrainzToken = ""
     @State private var isValidatingListenBrainz = false
     @State private var listenBrainzError: String?
+    @State private var inputDiscordAppID = ""
+    @State private var discordAppIDError: String?
+    @State private var isEditingDiscordAppID = false
     @State private var draggedTab: NewNetTab?
     @State private var availableCookieSources: [BrowserCookieSource] = []
     @State private var isSafariCookiesReadable = false
@@ -72,6 +75,12 @@ struct SettingsView: View {
                 }
 
                 Toggle("Resume downloads after app restart", isOn: autoResumeBinding)
+            }
+
+            // MARK: - Clipboard
+            Section("Clipboard") {
+                Toggle("Auto-copy screenshots", isOn: autoCopyScreenshotsBinding)
+                    .help("Automatically copy new macOS screenshots to clipboard and history.")
             }
 
             // MARK: - 2. Speech-to-Text
@@ -364,8 +373,9 @@ struct SettingsView: View {
                     // Last.fm Card
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Image(systemName: "music.note")
-                                .font(.system(size: 12, weight: .semibold))
+                            Image("provider.lastfm.fill")
+                                .renderingMode(.template)
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.red)
                             Text("Last.fm")
                                 .font(.system(size: 12, weight: .semibold))
@@ -510,8 +520,9 @@ struct SettingsView: View {
                     // ListenBrainz Card
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Image(systemName: "headphones")
-                                .font(.system(size: 12, weight: .semibold))
+                            Image("provider.metabrainz.fill")
+                                .renderingMode(.template)
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.orange)
                             Text("ListenBrainz")
                                 .font(.system(size: 12, weight: .semibold))
@@ -566,6 +577,99 @@ struct SettingsView: View {
                     .padding(12)
                     .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium)
 
+                    // Discord Rich Presence Card
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.small) {
+                        HStack(spacing: DesignTokens.Spacing.small) {
+                            Image("provider.discord.fill")
+                                .renderingMode(.template)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(DesignTokens.Colors.adaptiveAccent(for: colorScheme))
+                            Text("Discord Rich Presence")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Toggle("", isOn: discordEnabledBinding)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .disabled(!hasValidSavedDiscordAppID && !settings.isDiscordRichPresenceEnabled)
+                                .accessibilityLabel("Enable Discord Rich Presence")
+                        }
+
+                        if hasValidSavedDiscordAppID && !isEditingDiscordAppID {
+                            HStack(spacing: DesignTokens.Spacing.small) {
+                                discordStatusDot
+                                Text(discordCompactStatusText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if settings.isDiscordRichPresenceEnabled && !scrobbleCoordinator.discordStatus.isConnected {
+                                    Button("Retry") {
+                                        scrobbleCoordinator.refreshDiscordPresence()
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                    .accessibilityLabel("Retry Discord connection")
+                                }
+                                Button("Change") {
+                                    inputDiscordAppID = ""
+                                    discordAppIDError = nil
+                                    isEditingDiscordAppID = true
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                                .accessibilityLabel("Change Discord Application ID")
+                            }
+                        } else {
+                            HStack(alignment: .center, spacing: DesignTokens.Spacing.small) {
+                                TextField("Application ID", text: $inputDiscordAppID)
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .onSubmit {
+                                        saveDiscordApplicationID()
+                                    }
+                                    .accessibilityLabel("Discord Application ID")
+                                    .accessibilityHint("17 to 22 digit numeric ID from the Discord Developer Portal")
+
+                                Button("Save") {
+                                    saveDiscordApplicationID()
+                                }
+                                .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
+                                .controlSize(.small)
+                                .disabled(inputDiscordAppID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasValidSavedDiscordAppID)
+
+                                if isEditingDiscordAppID && hasValidSavedDiscordAppID {
+                                    Button("Cancel") {
+                                        inputDiscordAppID = ""
+                                        discordAppIDError = nil
+                                        isEditingDiscordAppID = false
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                }
+                            }
+
+                            if let error = discordAppIDError {
+                                Text(error)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                            }
+
+                            HStack {
+                                Spacer()
+                                if let portalURL = Self.discordDeveloperPortalURL {
+                                    Link("Developer Portal", destination: portalURL)
+                                        .font(.caption2)
+                                        .buttonStyle(.link)
+                                        .accessibilityLabel("Open Discord Developer Portal")
+                                }
+                            }
+                        }
+                    }
+                    .padding(DesignTokens.Spacing.medium)
+                    .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium)
+
                     // Privacy notice
                     HStack(spacing: 6) {
                         Image(systemName: "lock.shield.fill")
@@ -595,6 +699,8 @@ struct SettingsView: View {
             if let savedSecret = await scrobbleCoordinator.getSavedLastFMAPISecret() {
                 inputLastFMAPISecret = savedSecret
             }
+            inputDiscordAppID = ""
+            isEditingDiscordAppID = false
             installedYTDLPVersion = await ytDLPService.installedVersion(settings: settings)
         }
         .onChange(of: settings.browserCookieSource) { _, newValue in
@@ -653,6 +759,13 @@ struct SettingsView: View {
         )
     }
 
+    private var autoCopyScreenshotsBinding: Binding<Bool> {
+        Binding(
+            get: { settings.autoCopyScreenshotsToClipboard },
+            set: { settings.autoCopyScreenshotsToClipboard = $0 }
+        )
+    }
+
     private var launchAtLoginBinding: Binding<Bool> {
         Binding(
             get: { settings.launchAtLogin },
@@ -688,6 +801,59 @@ struct SettingsView: View {
             get: { settings.isListenBrainzEnabled },
             set: { settings.isListenBrainzEnabled = $0 }
         )
+    }
+
+    private var discordEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { settings.isDiscordRichPresenceEnabled },
+            set: { settings.isDiscordRichPresenceEnabled = $0 }
+        )
+    }
+
+    private static let discordDeveloperPortalURL = URL(string: "https://discord.com/developers/applications")
+
+    private var hasValidSavedDiscordAppID: Bool {
+        DiscordIPCFraming.isValidApplicationID(settings.discordApplicationID)
+    }
+
+    private var discordCompactStatusText: String {
+        guard settings.isDiscordRichPresenceEnabled else { return "Off" }
+        switch scrobbleCoordinator.discordStatus {
+        case .connected: return "Connected"
+        case .waitingForDiscord: return "Waiting for Discord"
+        case .needsApplicationID: return "Needs Application ID"
+        case .error(let message): return message
+        case .disabled: return "Off"
+        }
+    }
+
+    @ViewBuilder
+    private var discordStatusDot: some View {
+        Circle()
+            .fill(scrobbleCoordinator.discordStatus.indicatorColor(isEnabled: settings.isDiscordRichPresenceEnabled))
+            .frame(width: 6, height: 6)
+            .accessibilityHidden(true)
+    }
+
+    private func saveDiscordApplicationID() {
+        let trimmed = inputDiscordAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            discordAppIDError = nil
+            settings.discordApplicationID = ""
+            if settings.isDiscordRichPresenceEnabled {
+                settings.isDiscordRichPresenceEnabled = false
+            }
+            isEditingDiscordAppID = false
+            return
+        }
+        guard DiscordIPCFraming.isValidApplicationID(trimmed) else {
+            discordAppIDError = "Enter 17–22 digits."
+            return
+        }
+        discordAppIDError = nil
+        inputDiscordAppID = ""
+        isEditingDiscordAppID = false
+        settings.discordApplicationID = trimmed
     }
 
     private func moveTabUp(at index: Int) {
