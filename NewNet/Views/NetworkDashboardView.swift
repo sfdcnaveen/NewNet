@@ -7,6 +7,7 @@ struct NetworkDashboardView: View {
     @ObservedObject var speedTestService: SpeedTestService
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -59,8 +60,6 @@ struct NetworkDashboardView: View {
                         .font(.system(size: 11, weight: .semibold))
                     Spacer()
                     if speedTestService.isRunning {
-                        ProgressView(value: speedTestService.progress)
-                            .frame(width: 70)
                         Button("Cancel") { speedTestService.cancel() }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: .medium))
@@ -74,20 +73,37 @@ struct NetworkDashboardView: View {
                     }
                 }
 
-                if let down = speedTestService.downloadMegabitsPerSecond,
-                   let up = speedTestService.uploadMegabitsPerSecond,
-                   let latency = speedTestService.latencyMilliseconds {
-                    HStack(spacing: 8) {
-                        Text("↓\(formatted(down, decimals: 1)) Mbps  ↑\(formatted(up, decimals: 1)) Mbps")
+                if case .failed(let message) = speedTestService.phase {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        Text(message)
                             .font(.system(size: 10, weight: .medium))
-                            .monospacedDigit()
-                        Text("•")
-                            .foregroundStyle(.tertiary)
-                        Text("\(formatted(latency, decimals: 0)) ms latency")
-                            .font(.system(size: 10, weight: .medium))
-                            .monospacedDigit()
                             .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .accessibilityElement(children: .combine)
+                } else if speedTestService.latencyMilliseconds != nil
+                            || speedTestService.downloadMegabitsPerSecond != nil
+                            || speedTestService.uploadMegabitsPerSecond != nil {
+                    HStack(spacing: 8) {
+                        Text("↓\(speedTestService.downloadMegabitsPerSecond.map { "\(formatted($0, decimals: 1)) Mbps" } ?? "—")  ↑\(speedTestService.uploadMegabitsPerSecond.map { "\(formatted($0, decimals: 1)) Mbps" } ?? "—")")
+                            .font(.system(size: 10, weight: .medium))
+                            .monospacedDigit()
+                        if let latency = speedTestService.latencyMilliseconds {
+                            Text("•")
+                                .foregroundStyle(.tertiary)
+                            Text("\(formatted(latency, decimals: 0)) ms")
+                                .font(.system(size: 10, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .transition(reduceMotion ? .identity : .opacity)
                 }
             }
             .padding(12)

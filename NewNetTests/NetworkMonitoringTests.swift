@@ -2745,3 +2745,182 @@ final class ScreenshotClipboardTests: XCTestCase {
     }
 }
 
+// MARK: - SpeedTestService Tests
+
+private final class StubSpeedTestURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var _handler: Handler?
+
+    static var handler: Handler? {
+        get { lock.withLock { _handler } }
+        set { lock.withLock { _handler = newValue } }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        let (response, data) = handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+@MainActor
+final class SpeedTestServiceTests: XCTestCase {
+    private let baseURL = URL(string: "https://speed.cloudflare.com")!
+
+    override func tearDown() {
+        StubSpeedTestURLProtocol.handler = nil
+        super.tearDown()
+    }
+
+    func testURLBuildersDoNotPercentEncodeQuerySeparator() throws {
+        let downURL = try XCTUnwrap(SpeedTestService.makeDownloadURL(baseURL: baseURL, byteCount: 25_000_000, nonce: "abc-123"))
+        XCTAssertFalse(downURL.absoluteString.contains("%3F"))
+        XCTAssertEqual(downURL.path, "/__down")
+        let downComponents = try XCTUnwrap(URLComponents(url: downURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(downComponents.queryItems?.first(where: { $0.name == "bytes" })?.value, "25000000")
+        XCTAssertEqual(downComponents.queryItems?.first(where: { $0.name == "nocache" })?.value, "abc-123")
+
+        let upURL = try XCTUnwrap(SpeedTestService.makeUploadURL(baseURL: baseURL, nonce: "xyz-789"))
+        XCTAssertFalse(upURL.absoluteString.contains("%3F"))
+        XCTAssertEqual(upURL.path, "/__up")
+        let upComponents = try XCTUnwrap(URLComponents(url: upURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(upComponents.queryItems?.first(where: { $0.name == "nocache" })?.value, "xyz-789")
+    }
+
+    func testHTTPResponseValidationRejectsErrorsAndHTML() {
+        let okBinary = HTTPURLResponse(url: baseURL, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/octet-stream"])
+        let okEmpty = HTTPURLResponse(url: baseURL, statusCode: 200, httpVersion: nil, headerFields: nil)
+        let okHTML = HTTPURLResponse(url: baseURL, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/html; charset=utf-8"])
+        let notFound = HTTPURLResponse(url: baseURL, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "text/html"])
+        let serverError = HTTPURLResponse(url: baseURL, statusCode: 500, httpVersion: nil, headerFields: nil)
+
+        XCTAssertTrue(SpeedTestService.isValidHTTPResponse(okBinary, rejectHTML: true))
+        XCTAssertTrue(SpeedTestService.isValidHTTPResponse(okEmpty, rejectHTML: true))
+        XCTAssertFalse(SpeedTestService.isValidHTTPResponse(okHTML, rejectHTML: true))
+        XCTAssertTrue(SpeedTestService.isValidHTTPResponse(okHTML, rejectHTML: false))
+        XCTAssertFalse(SpeedTestService.isValidHTTPResponse(notFound, rejectHTML: true))
+        XCTAssertFalse(SpeedTestService.isValidHTTPResponse(notFound, rejectHTML: false))
+        XCTAssertFalse(SpeedTestService.isValidHTTPResponse(serverError, rejectHTML: false))
+        XCTAssertFalse(SpeedTestService.isValidHTTPResponse(nil, rejectHTML: false))
+    }
+
+    func testServerTimingParsing() {
+        let combined = #"cfSpeedEdge;dur=2.5, cfSpeedWorker;dur=17.5, cfL4;desc="?proto=TCP&rtt=26771&min_rtt=26699""#
+        let rtt = SpeedTestService.parseServerTimingRTTMilliseconds(from: combined)
+        XCTAssertNotNil(rtt)
+        XCTAssertEqual(rtt ?? 0, 26.771, accuracy: 0.001)
+
+        let processing = SpeedTestService.parseServerProcessingMilliseconds(from: combined)
+        XCTAssertEqual(processing, 20.0, accuracy: 0.001)
+
+        XCTAssertNil(SpeedTestService.parseServerTimingRTTMilliseconds(from: "cfSpeedEdge;dur=2"))
+        XCTAssertEqual(SpeedTestService.parseServerProcessingMilliseconds(from: nil), 0)
+    }
+
+    func testLatencyMetricsRejectsOutliersAndEmptyInput() {
+        XCTAssertNil(SpeedTestService.computeLatencyMetrics(samplesMs: []))
+        XCTAssertNil(SpeedTestService.computeLatencyMetrics(samplesMs: [0, -5, .nan]))
+
+        let metrics = SpeedTestService.computeLatencyMetrics(samplesMs: [24, 26, 25, 27, 2500])
+        XCTAssertNotNil(metrics)
+        XCTAssertEqual(metrics?.median ?? 0, 25.5, accuracy: 0.01)
+        XCTAssertLessThan(metrics?.jitter ?? 999, 5.0)
+    }
+
+    func testThroughputTrimmedMeanDiscardsRampUpAndOutliers() {
+        XCTAssertNil(SpeedTestService.computeThroughputMbps(samples: [], rampUpSeconds: 1.5))
+
+        let samples: [SpeedTestService.ThroughputSample] = [
+            .init(elapsedSeconds: 0.25, megabitsPerSecond: 10),
+            .init(elapsedSeconds: 0.50, megabitsPerSecond: 20),
+            .init(elapsedSeconds: 1.00, megabitsPerSecond: 40),
+            .init(elapsedSeconds: 1.50, megabitsPerSecond: 180),
+            .init(elapsedSeconds: 1.75, megabitsPerSecond: 190),
+            .init(elapsedSeconds: 2.00, megabitsPerSecond: 195),
+            .init(elapsedSeconds: 2.25, megabitsPerSecond: 200),
+            .init(elapsedSeconds: 2.50, megabitsPerSecond: 205),
+            .init(elapsedSeconds: 2.75, megabitsPerSecond: 200),
+            .init(elapsedSeconds: 3.00, megabitsPerSecond: 400), // burst outlier
+            .init(elapsedSeconds: 3.25, megabitsPerSecond: 50),  // dip outlier
+            .init(elapsedSeconds: 3.50, megabitsPerSecond: 198),
+            .init(elapsedSeconds: 3.75, megabitsPerSecond: 202),
+            .init(elapsedSeconds: 4.00, megabitsPerSecond: 199),
+        ]
+        let result = SpeedTestService.computeThroughputMbps(samples: samples, rampUpSeconds: 1.5)
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result ?? 0, 196.6, accuracy: 2.0)
+    }
+
+    func testAdaptiveUploadChunkSizing() {
+        XCTAssertEqual(SpeedTestService.nextUploadChunkSize(current: 1_000_000, durationSeconds: 0.4), 4_000_000)
+        XCTAssertEqual(SpeedTestService.nextUploadChunkSize(current: 4_000_000, durationSeconds: 0.5), 8_000_000)
+        XCTAssertEqual(SpeedTestService.nextUploadChunkSize(current: 2_000_000, durationSeconds: 1.2), 4_000_000)
+        XCTAssertEqual(SpeedTestService.nextUploadChunkSize(current: 1_000_000, durationSeconds: 3.0), 1_000_000)
+    }
+
+    func testServiceFailsCleanlyOn404InsteadOfSavingBogusResult() async {
+        let suiteName = "test.newnet.speedtest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        StubSpeedTestURLProtocol.handler = { request in
+            let url = request.url ?? URL(string: "https://speed.cloudflare.com")!
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 404,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/html"]
+            )!
+            return (response, Data(repeating: 0x41, count: 9_332))
+        }
+
+        let config = SpeedTestService.Configuration(
+            baseURL: baseURL,
+            streamCount: 2,
+            phaseDurationSeconds: 1.0,
+            rampUpSeconds: 0.25,
+            sampleIntervalMilliseconds: 100,
+            downloadChunkBytes: 100_000,
+            initialUploadChunkBytes: 50_000,
+            maxUploadChunkBytes: 100_000,
+            latencyProbeCount: 3
+        )
+        let service = SpeedTestService(
+            defaults: defaults,
+            configuration: config,
+            protocolClasses: [StubSpeedTestURLProtocol.self]
+        )
+        service.start()
+
+        for _ in 0..<60 {
+            if case .failed = service.phase { break }
+            if service.phase == .complete { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+
+        if case .failed = service.phase {
+            // Expected: 404 must fail cleanly, never record a fake 1.8 Mbps download.
+        } else {
+            XCTFail("Expected .failed phase on HTTP 404 responses, got \(service.phase)")
+        }
+        XCTAssertNil(service.downloadMegabitsPerSecond)
+        XCTAssertNil(service.uploadMegabitsPerSecond)
+        XCTAssertTrue(service.history.isEmpty)
+    }
+}
+
+
