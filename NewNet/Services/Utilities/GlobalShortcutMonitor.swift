@@ -171,8 +171,7 @@ final class GlobalShortcutMonitor: ObservableObject {
     var onTrigger: (() -> Void)?
 
     private var matcher: ShortcutMatcher
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let tapController = CGEventTapController()
     private var cancellables: Set<AnyCancellable> = []
 
     init(shortcut: TranscriptionShortcut = .functionKey) {
@@ -200,10 +199,8 @@ final class GlobalShortcutMonitor: ObservableObject {
             .store(in: &cancellables)
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            stop()
-        }
+    isolated deinit {
+        tapController.stop()
     }
 
     func start() {
@@ -217,49 +214,35 @@ final class GlobalShortcutMonitor: ObservableObject {
         hasPermissionError = false
         matcher.reset()
 
-        let eventMask = (1 << CGEventType.flagsChanged.rawValue)
-            | (1 << CGEventType.keyDown.rawValue)
-            | (1 << CGEventType.keyUp.rawValue)
-        let observer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        let eventMask = CGEventMask(
+            (1 << CGEventType.flagsChanged.rawValue)
+                | (1 << CGEventType.keyDown.rawValue)
+                | (1 << CGEventType.keyUp.rawValue)
+        )
 
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        let started = tapController.start(
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(eventMask),
-            callback: { proxy, type, event, refcon -> Unmanaged<CGEvent>? in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let monitor = Unmanaged<GlobalShortcutMonitor>.fromOpaque(refcon).takeUnretainedValue()
-                return monitor.handleCGEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: observer
-        ) else {
+            eventsOfInterest: eventMask
+        ) { [weak self] proxy, type, event in
+            guard let self else { return Unmanaged.passUnretained(event) }
+            return self.handleCGEvent(proxy: proxy, type: type, event: event)
+        }
+
+        guard started else {
             hasPermissionError = true
             Self.logger.error("Failed to create CGEvent tap for global speech shortcut")
             return
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-
-        self.eventTap = tap
-        self.runLoopSource = source
         self.isRunning = true
-        CGEvent.tapEnable(tap: tap, enable: true)
         Self.logger.info("Global speech shortcut tap installed (\(self.shortcut.displayName))")
     }
 
     func stop() {
         guard isRunning else { return }
 
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            self.runLoopSource = nil
-        }
-        self.eventTap = nil
+        tapController.stop()
         self.isRunning = false
         matcher.reset()
         Self.logger.info("Global speech shortcut tap removed")
@@ -270,10 +253,8 @@ final class GlobalShortcutMonitor: ObservableObject {
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
+        _ = proxy
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
             matcher.reset()
             return Unmanaged.passUnretained(event)
         }

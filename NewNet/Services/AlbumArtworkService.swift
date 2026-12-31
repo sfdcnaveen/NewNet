@@ -247,6 +247,7 @@ actor AlbumArtworkService: AlbumArtworkServiceProtocol {
     private let session: URLSession
     private let maxCacheEntries: Int
     private var cache: [String: AlbumArtworkResult] = [:]
+    private var inFlightTasks: [String: Task<AlbumArtworkResult, Never>] = [:]
     private var insertionOrder: [String] = []
 
     init(session: URLSession? = nil, maxCacheEntries: Int = 50) {
@@ -267,33 +268,58 @@ actor AlbumArtworkService: AlbumArtworkServiceProtocol {
             return cached
         }
 
-        var resolvedURL: URL? = validatedHTTPSURL(track.artworkURL)
-        if resolvedURL == nil {
-            resolvedURL = await fetchITunesArtworkURL(for: track)
+        if let existingTask = inFlightTasks[key] {
+            return await existingTask.value
         }
 
-        var imageData: Data?
-        var colors: (primary: ArtworkRGB, secondary: ArtworkRGB)?
-
-        if let resolvedURL {
-            if let (data, response) = try? await session.data(from: resolvedURL),
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               !data.isEmpty,
-               data.count <= 8_000_000 {
-                imageData = data
-                colors = AlbumArtworkMatcher.extractDominantColors(from: data)
+        let task = Task<AlbumArtworkResult, Never> {
+            var resolvedURL: URL? = validatedHTTPSURL(track.artworkURL)
+            if resolvedURL == nil {
+                resolvedURL = await fetchITunesArtworkURL(for: track)
             }
+
+            if Task.isCancelled {
+                return AlbumArtworkResult(artworkURL: nil, imageData: nil, primaryColor: nil, secondaryColor: nil)
+            }
+
+            var imageData: Data?
+            var colors: (primary: ArtworkRGB, secondary: ArtworkRGB)?
+
+            if let resolvedURL {
+                do {
+                    let (data, response) = try await session.data(from: resolvedURL)
+                    if let http = response as? HTTPURLResponse,
+                       (200...299).contains(http.statusCode),
+                       !data.isEmpty,
+                       data.count <= 8_000_000 {
+                        imageData = data
+                        colors = AlbumArtworkMatcher.extractDominantColors(from: data)
+                    }
+                } catch is CancellationError {
+                    return AlbumArtworkResult(artworkURL: nil, imageData: nil, primaryColor: nil, secondaryColor: nil)
+                } catch let urlError as URLError where urlError.code == .cancelled {
+                    return AlbumArtworkResult(artworkURL: nil, imageData: nil, primaryColor: nil, secondaryColor: nil)
+                } catch {
+                    // Leave imageData nil on network failure.
+                }
+            }
+
+            let result = AlbumArtworkResult(
+                artworkURL: resolvedURL,
+                imageData: imageData,
+                primaryColor: colors?.primary,
+                secondaryColor: colors?.secondary
+            )
+
+            if !Task.isCancelled, (imageData != nil || resolvedURL == nil) {
+                storeInCache(result, for: key)
+            }
+            return result
         }
 
-        let result = AlbumArtworkResult(
-            artworkURL: resolvedURL,
-            imageData: imageData,
-            primaryColor: colors?.primary,
-            secondaryColor: colors?.secondary
-        )
-
-        storeInCache(result, for: key)
+        inFlightTasks[key] = task
+        let result = await task.value
+        inFlightTasks.removeValue(forKey: key)
         return result
     }
 
@@ -305,7 +331,7 @@ actor AlbumArtworkService: AlbumArtworkServiceProtocol {
             return nil
         }
 
-        guard let decoded = try? JSONDecoder().decode(ITunesSearchResponse.self, from: data),
+        guard let decoded = try? HTTPClient.sharedDecoder.decode(ITunesSearchResponse.self, from: data),
               let results = decoded.results,
               let best = AlbumArtworkMatcher.selectBestMatch(from: results, for: track),
               let artStr = best.artworkUrl100 else {

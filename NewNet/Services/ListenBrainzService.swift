@@ -16,11 +16,38 @@ final class ListenBrainzService: ListenBrainzServiceProtocol, Sendable {
         self.urlSession = session
     }
 
-    func validateToken(_ token: String) async throws -> (valid: Bool, username: String) {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanToken.isEmpty else {
-            throw ListenBrainzError.emptyToken
+    private struct ValidateResponse: Decodable {
+        let code: Int?
+        let message: String?
+        let valid: Bool?
+        let user_name: String?
+    }
+
+    private struct SubmitPayload: Encodable {
+        struct Item: Encodable {
+            struct TrackMetadataPayload: Encodable {
+                struct AdditionalInfo: Encodable {
+                    let media_player: String
+                    let submission_client: String
+                    let duration_ms: Int?
+                }
+
+                let artist_name: String
+                let track_name: String
+                let release_name: String?
+                let additional_info: AdditionalInfo
+            }
+
+            let listened_at: Int?
+            let track_metadata: TrackMetadataPayload
         }
+
+        let listen_type: String
+        let payload: [Item]
+    }
+
+    func validateToken(_ token: String) async throws -> (valid: Bool, username: String) {
+        let cleanToken = try sanitizedToken(token)
 
         let url = baseURL.appendingPathComponent("validate-token")
         var request = URLRequest(url: url)
@@ -31,16 +58,12 @@ final class ListenBrainzService: ListenBrainzServiceProtocol, Sendable {
             throw ListenBrainzError.invalidResponse
         }
 
-        struct ValidateResponse: Decodable {
-            let code: Int?
-            let message: String?
-            let valid: Bool
-            let user_name: String?
+        let decoded = try? HTTPClient.sharedDecoder.decode(ValidateResponse.self, from: data)
+        guard httpResponse.statusCode == 200 else {
+            throw ListenBrainzError.invalidToken(decoded?.message ?? "HTTP \(httpResponse.statusCode)")
         }
-
-        let decoded = try JSONDecoder().decode(ValidateResponse.self, from: data)
-        guard httpResponse.statusCode == 200, decoded.valid, let username = decoded.user_name else {
-            throw ListenBrainzError.invalidToken(decoded.message ?? "Invalid user token")
+        guard let decoded, decoded.valid == true, let username = decoded.user_name else {
+            throw ListenBrainzError.invalidToken(decoded?.message ?? "Invalid user token")
         }
 
         return (true, username)
@@ -64,16 +87,24 @@ final class ListenBrainzService: ListenBrainzServiceProtocol, Sendable {
         )
     }
 
+    private func sanitizedToken(_ token: String) throws -> String {
+        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanToken.isEmpty else {
+            throw ListenBrainzError.emptyToken
+        }
+        guard !cleanToken.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw ListenBrainzError.invalidToken("Token contains invalid newline characters.")
+        }
+        return cleanToken
+    }
+
     private func submit(
         listenType: String,
         track: TrackMetadata,
         timestamp: Date?,
         token: String
     ) async throws {
-        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanToken.isEmpty else {
-            throw ListenBrainzError.emptyToken
-        }
+        let cleanToken = try sanitizedToken(token)
 
         let url = baseURL.appendingPathComponent("submit-listens")
         var request = URLRequest(url: url)
@@ -81,36 +112,28 @@ final class ListenBrainzService: ListenBrainzServiceProtocol, Sendable {
         request.setValue("Token \(cleanToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        var trackMeta: [String: Any] = [
-            "artist_name": track.artist,
-            "track_name": track.title
-        ]
-        if let album = track.album, !album.isEmpty {
-            trackMeta["release_name"] = album
-        }
+        let releaseName = (track.album?.isEmpty == false) ? track.album : nil
+        let durationMs = track.duration > 0 ? Int(track.duration * 1000) : nil
+        let payload = SubmitPayload(
+            listen_type: listenType,
+            payload: [
+                SubmitPayload.Item(
+                    listened_at: timestamp.map { Int($0.timeIntervalSince1970) },
+                    track_metadata: SubmitPayload.Item.TrackMetadataPayload(
+                        artist_name: track.artist,
+                        track_name: track.title,
+                        release_name: releaseName,
+                        additional_info: SubmitPayload.Item.TrackMetadataPayload.AdditionalInfo(
+                            media_player: track.player.rawValue,
+                            submission_client: "NewNet",
+                            duration_ms: durationMs
+                        )
+                    )
+                )
+            ]
+        )
 
-        var additionalInfo: [String: Any] = [
-            "media_player": track.player.rawValue,
-            "submission_client": "NewNet"
-        ]
-        if track.duration > 0 {
-            additionalInfo["duration_ms"] = Int(track.duration * 1000)
-        }
-        trackMeta["additional_info"] = additionalInfo
-
-        var payloadItem: [String: Any] = [
-            "track_metadata": trackMeta
-        ]
-        if let timestamp = timestamp {
-            payloadItem["listened_at"] = Int(timestamp.timeIntervalSince1970)
-        }
-
-        let bodyObject: [String: Any] = [
-            "listen_type": listenType,
-            "payload": [payloadItem]
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: bodyObject)
+        request.httpBody = try HTTPClient.sharedEncoder.encode(payload)
 
         let (data, response) = try await urlSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {

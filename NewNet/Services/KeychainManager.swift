@@ -265,20 +265,43 @@ actor KeychainManager {
 
     // MARK: - Hardened Cryptographic Vault Fallback (Unentitled / Ad-Hoc Builds)
 
+    private enum VaultLoadResult {
+        case missingVault
+        case loaded([String: String])
+        case unreadableOrCorrupt
+    }
+
     private func saveToEncryptedFileVault(key: String, value: String) -> Bool {
-        var dict = loadEncryptedDictionary()
-        dict[key] = value
-        return persistEncryptedDictionary(dict)
+        switch loadEncryptedDictionary() {
+        case .missingVault:
+            return persistEncryptedDictionary([key: value])
+        case .loaded(var dict):
+            dict[key] = value
+            return persistEncryptedDictionary(dict)
+        case .unreadableOrCorrupt:
+            Self.logger.error("Refusing to overwrite unreadable encrypted vault during save")
+            return false
+        }
     }
 
     private func getFromEncryptedFileVault(key: String) -> String? {
-        loadEncryptedDictionary()[key]
+        guard case .loaded(let dict) = loadEncryptedDictionary() else {
+            return nil
+        }
+        return dict[key]
     }
 
     private func deleteFromEncryptedFileVault(key: String) -> Bool {
-        var dict = loadEncryptedDictionary()
-        dict.removeValue(forKey: key)
-        return persistEncryptedDictionary(dict)
+        switch loadEncryptedDictionary() {
+        case .missingVault:
+            return true
+        case .loaded(var dict):
+            dict.removeValue(forKey: key)
+            return persistEncryptedDictionary(dict)
+        case .unreadableOrCorrupt:
+            Self.logger.error("Refusing to overwrite unreadable encrypted vault during delete")
+            return false
+        }
     }
 
     private func deleteFromEncryptedFileVaultIfPresent(key: String) -> Bool {
@@ -289,27 +312,35 @@ actor KeychainManager {
         return deleteFromEncryptedFileVault(key: key)
     }
 
-    private func loadOrCreateRandomMasterKey() -> SymmetricKey? {
+    private func loadExistingMasterKey() -> SymmetricKey? {
         if let cachedMasterKey {
             return cachedMasterKey
+        }
+        guard let masterKeyFileURL,
+              let existingData = try? Data(contentsOf: masterKeyFileURL),
+              existingData.count == 32 else {
+            return nil
+        }
+        let key = SymmetricKey(data: existingData)
+        cachedMasterKey = key
+        return key
+    }
+
+    private func loadOrCreateRandomMasterKey() -> SymmetricKey? {
+        if let existing = loadExistingMasterKey() {
+            return existing
         }
         guard let storageDirectoryURL, let masterKeyFileURL else {
             return nil
         }
-
-        if let existingData = try? Data(contentsOf: masterKeyFileURL),
-           existingData.count == 32 {
-            let key = SymmetricKey(data: existingData)
-            cachedMasterKey = key
-            return key
+        // Never overwrite an existing master key file if it was present but unreadable/corrupt.
+        if FileManager.default.fileExists(atPath: masterKeyFileURL.path(percentEncoded: false)) {
+            Self.logger.error("Existing vault master key file is unreadable or invalid; refusing to replace it")
+            return nil
         }
 
         do {
-            try FileManager.default.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o700],
-                ofItemAtPath: storageDirectoryURL.path(percentEncoded: false)
-            )
+            try ensureOwnerOnlyStorageDirectory(at: storageDirectoryURL)
             let newKey = SymmetricKey(size: .bits256)
             let rawKey = newKey.withUnsafeBytes { Data($0) }
             try Self.writeAtomicallyOwnerOnly(rawKey, to: masterKeyFileURL)
@@ -321,20 +352,25 @@ actor KeychainManager {
         }
     }
 
-    private func loadEncryptedDictionary() -> [String: String] {
+    private func loadEncryptedDictionary() -> VaultLoadResult {
         guard let vaultFileURL,
-              FileManager.default.fileExists(atPath: vaultFileURL.path(percentEncoded: false)),
-              let masterKey = loadOrCreateRandomMasterKey(),
+              FileManager.default.fileExists(atPath: vaultFileURL.path(percentEncoded: false)) else {
+            return .missingVault
+        }
+        guard let masterKey = loadExistingMasterKey(),
               let data = try? Data(contentsOf: vaultFileURL) else {
-            return [:]
+            Self.logger.error("Encrypted vault exists on disk but key or ciphertext could not be read")
+            return .unreadableOrCorrupt
         }
 
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: data)
             let decryptedData = try AES.GCM.open(sealedBox, using: masterKey)
-            return try JSONDecoder().decode([String: String].self, from: decryptedData)
+            let decoded = try JSONDecoder().decode([String: String].self, from: decryptedData)
+            return .loaded(decoded)
         } catch {
-            return [:]
+            Self.logger.error("Encrypted vault decryption/decoding failed: \(error.localizedDescription)")
+            return .unreadableOrCorrupt
         }
     }
 
@@ -346,7 +382,7 @@ actor KeychainManager {
         }
 
         do {
-            try FileManager.default.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true)
+            try ensureOwnerOnlyStorageDirectory(at: storageDirectoryURL)
             let jsonData = try JSONEncoder().encode(dict)
             let sealedBox = try AES.GCM.seal(jsonData, using: masterKey)
             guard let combined = sealedBox.combined else { return false }
@@ -356,6 +392,14 @@ actor KeychainManager {
             Self.logger.error("Failed to persist encrypted vault: \(error.localizedDescription)")
             return false
         }
+    }
+
+    private func ensureOwnerOnlyStorageDirectory(at directoryURL: URL) throws {
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: directoryURL.path(percentEncoded: false)
+        )
     }
 
     // MARK: - Legacy Vault Migration

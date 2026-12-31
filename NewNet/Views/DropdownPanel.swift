@@ -389,66 +389,11 @@ struct DropdownPanel: View {
             }
 
             if let validationMessage = downloadManagerViewModel.validationMessage {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.red)
-                            .padding(.top, 2)
-                        
-                        Text(validationMessage)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Spacer(minLength: 0)
-
-                        Button {
-                            downloadManagerViewModel.validationMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 2)
-                        .accessibilityLabel("Dismiss error")
-                        .help("Dismiss")
-                    }
-
-                    if validationMessage.contains("Settings") || validationMessage.contains("Full Disk Access") {
-                        HStack(spacing: 8) {
-                            if validationMessage.contains("Full Disk Access") || validationMessage.contains("System Settings") {
-                                Button {
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                        NSWorkspace.shared.open(url)
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "lock.shield")
-                                        Text("Open System Settings")
-                                    }
-                                }
-                                .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, cornerRadius: DesignTokens.Radius.chip))
-                                .controlSize(.small)
-                            }
-
-                            if let onSettingsTapped {
-                                Button {
-                                    onSettingsTapped()
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "gearshape")
-                                        Text("NewNet Settings")
-                                    }
-                                }
-                                .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(.leading, 22)
-                    }
-                }
+                DownloadValidationErrorBox(
+                    message: validationMessage,
+                    onDismiss: { downloadManagerViewModel.validationMessage = nil },
+                    onSettingsTapped: onSettingsTapped
+                )
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -501,60 +446,11 @@ struct DropdownPanel: View {
         .padding(.vertical, 8)
     }
 
-    private var activeDownloadCount: Int {
-        downloadManagerViewModel.activeDownloads.count
-    }
-
-    private var activeIndicatorColor: Color {
-        activeDownloadCount == 0 ? .secondary : .accentColor
-    }
-
     private func sectionTitle(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(.secondary)
             .padding(.bottom, 2)
-    }
-
-    private func compactUsageMetric(
-        symbol: String,
-        tint: Color,
-        amount: String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 18))
-                .foregroundStyle(tint)
-
-            Text(amount)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
-        .liquidGlassControl()
-    }
-
-    private func actionRow(title: String, systemImage: String, role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
-        Button(role: role, action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 14, weight: .medium))
-                    .frame(width: 18)
-
-                Text(title)
-                    .font(.system(size: 15, weight: .medium))
-
-                Spacer()
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(role == .destructive ? .red : .primary)
-        .menuItemBackground()
     }
 }
 
@@ -622,66 +518,11 @@ private struct MediaFormatSelectionScreen: View {
             .scrollIndicators(.automatic)
 
             if let validationMessage = downloadManagerViewModel.validationMessage {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.red)
-                            .padding(.top, 2)
-                        
-                        Text(validationMessage)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Spacer(minLength: 0)
-
-                        Button {
-                            downloadManagerViewModel.validationMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.top, 2)
-                        .accessibilityLabel("Dismiss error")
-                        .help("Dismiss")
-                    }
-
-                    if validationMessage.contains("Settings") || validationMessage.contains("Full Disk Access") {
-                        HStack(spacing: 8) {
-                            if validationMessage.contains("Full Disk Access") || validationMessage.contains("System Settings") {
-                                Button {
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                        NSWorkspace.shared.open(url)
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "lock.shield")
-                                        Text("Open System Settings")
-                                    }
-                                }
-                                .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, cornerRadius: DesignTokens.Radius.chip))
-                                .controlSize(.small)
-                            }
-
-                            if let onSettingsTapped {
-                                Button {
-                                    onSettingsTapped()
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "gearshape")
-                                        Text("NewNet Settings")
-                                    }
-                                }
-                                .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(.leading, 22)
-                    }
-                }
+                DownloadValidationErrorBox(
+                    message: validationMessage,
+                    onDismiss: { downloadManagerViewModel.validationMessage = nil },
+                    onSettingsTapped: onSettingsTapped
+                )
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
                 .transition(.opacity.combined(with: .move(edge: .top)))
@@ -800,7 +641,7 @@ private struct MediaFormatSelectionScreen: View {
                     }
 
                     if let duration = pendingSelection.mediaInfo.duration {
-                        infoChip(text: durationString(for: duration))
+                        infoChip(text: TimeFormatting.formatTimestamp(duration, padMinutes: true))
                     }
                 }
             }
@@ -839,14 +680,6 @@ private struct MediaFormatSelectionScreen: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(Capsule(style: .continuous).fill(Color.primary.opacity(0.08)))
-    }
-
-    private func durationString(for duration: TimeInterval) -> String {
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = duration >= 3600 ? [.hour, .minute, .second] : [.minute, .second]
-        formatter.unitsStyle = .positional
-        formatter.zeroFormattingBehavior = [.pad]
-        return formatter.string(from: duration) ?? ""
     }
 }
 
@@ -904,7 +737,7 @@ private struct GIFClipEditor: View {
                 timeField(title: "To", value: pendingSelection.gifEnd) { value in
                     onChange(pendingSelection.gifStart, value)
                 }
-                Text(durationString(pendingSelection.gifDuration))
+                Text(TimeFormatting.formatTimestamp(pendingSelection.gifDuration))
                     .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -930,11 +763,6 @@ private struct GIFClipEditor: View {
 
     private func isPresetSelected(_ preset: TimeInterval) -> Bool {
         abs(pendingSelection.gifDuration - preset) < 0.05
-    }
-
-    private func durationString(_ duration: TimeInterval) -> String {
-        let totalSeconds = Int(duration.rounded())
-        return "\(totalSeconds / 60):\(String(format: "%02d", totalSeconds % 60))"
     }
 }
 
@@ -1276,39 +1104,66 @@ private struct LoadingGlyph: View {
     }
 }
 
-private struct FlowLayout<Content: View>: View {
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-    @ViewBuilder let content: Content
+private struct DownloadValidationErrorBox: View {
+    let message: String
+    let onDismiss: () -> Void
+    var onSettingsTapped: (() -> Void)?
 
     var body: some View {
-        content
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.red)
+                    .padding(.top, 2)
 
-private struct AddButtonStyle: ButtonStyle {
-    @State private var isHovering = false
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+                Text(message)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12, weight: .bold))
-            .foregroundStyle(Color.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.accentColor.opacity(isEnabled ? (configuration.isPressed ? 0.8 : (isHovering ? 0.9 : 1.0)) : 0.4))
-            )
-            .opacity(isEnabled ? 1.0 : 0.6)
-            .onHover { hovering in
-                isHovering = hovering
+                Spacer(minLength: 0)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+                .accessibilityLabel("Dismiss error")
+                .help("Dismiss")
             }
-            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
-            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
-            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isEnabled)
+
+            if message.contains("Settings") || message.contains("Full Disk Access") {
+                HStack(spacing: 8) {
+                    if message.contains("Full Disk Access") || message.contains("System Settings") {
+                        Button {
+                            SystemSettingsLinks.openFullDiskAccess()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "lock.shield")
+                                Text("Open System Settings")
+                            }
+                        }
+                        .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, cornerRadius: DesignTokens.Radius.chip))
+                        .controlSize(.small)
+                    }
+
+                    if let onSettingsTapped {
+                        Button(action: onSettingsTapped) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "gearshape")
+                                Text("NewNet Settings")
+                            }
+                        }
+                        .buttonStyle(LiquidGlassButtonStyle(cornerRadius: DesignTokens.Radius.chip))
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.leading, 22)
+            }
+        }
     }
 }
 
@@ -1363,10 +1218,23 @@ private struct UpdateBannerSection: View {
                         .accessibilityLabel("Downloading update")
                         .accessibilityValue("\(Int((updateManager.updateDownloadProgress * 100).rounded())) percent")
                 } else {
-                    Button("Install") {
-                        updateManager.installUpdate()
+                    HStack(spacing: 6) {
+                        Button("Install") {
+                            updateManager.installUpdate()
+                        }
+                        .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
+
+                        Button {
+                            updateManager.dismissAvailableUpdate()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss update notification")
+                        .help("Dismiss")
                     }
-                    .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
                 }
             }
             .padding(.horizontal, 12)

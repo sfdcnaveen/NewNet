@@ -522,7 +522,7 @@ nonisolated enum DiscordIPCError: Error, Sendable {
 }
 
 /// Accessed strictly on `DiscordRichPresenceService.ioQueue`.
-nonisolated private final class DiscordUnixSocketTransport: @unchecked Sendable {
+nonisolated final class DiscordUnixSocketTransport: @unchecked Sendable {
     private var fd: Int32 = -1
 
     deinit {
@@ -662,6 +662,8 @@ nonisolated private final class DiscordUnixSocketTransport: @unchecked Sendable 
     }
 
     private static func openSocket(at path: String) -> Int32? {
+        guard isSafeSocketPath(path) else { return nil }
+
         var addr = sockaddr_un()
         let pathBytes = path.utf8CString
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
@@ -690,11 +692,34 @@ nonisolated private final class DiscordUnixSocketTransport: @unchecked Sendable 
             }
         }
 
-        guard connectResult == 0 else {
+        guard connectResult == 0, isPeerOwnedByCurrentUser(descriptor) else {
             Darwin.close(descriptor)
             return nil
         }
 
         return descriptor
+    }
+
+    static func isSafeSocketPath(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        let type = st.st_mode & S_IFMT
+        // Reject symlinks and non-socket files.
+        guard type == S_IFSOCK else { return false }
+        // Socket must be owned by the current user and not writable by group/others.
+        guard st.st_uid == getuid(), (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+            return false
+        }
+        return true
+    }
+
+    private static func isPeerOwnedByCurrentUser(_ descriptor: Int32) -> Bool {
+        var cred = xucred()
+        var len = socklen_t(MemoryLayout<xucred>.size)
+        guard getsockopt(descriptor, SOL_LOCAL, LOCAL_PEERCRED, &cred, &len) == 0,
+              cred.cr_version == XUCRED_VERSION else {
+            return false
+        }
+        return cred.cr_uid == getuid()
     }
 }

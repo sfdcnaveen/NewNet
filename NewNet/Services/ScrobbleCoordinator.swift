@@ -400,7 +400,12 @@ final class ScrobbleCoordinator: ObservableObject {
         }
 
         let token = try await lastFMService.generateAuthToken(apiKey: trimmedKey)
-        guard let authURL = URL(string: "https://www.last.fm/api/auth/?api_key=\(trimmedKey)&token=\(token)") else {
+        var components = URLComponents(string: "https://www.last.fm/api/auth/")
+        components?.queryItems = [
+            URLQueryItem(name: "api_key", value: trimmedKey),
+            URLQueryItem(name: "token", value: token)
+        ]
+        guard let authURL = components?.url else {
             throw LastFMError.invalidURL
         }
 
@@ -444,13 +449,21 @@ final class ScrobbleCoordinator: ObservableObject {
     // MARK: - Last.fm Account Management
 
     func connectLastFMWithSession(username: String, sessionKey: String, apiKey: String? = nil, apiSecret: String? = nil) async {
-        _ = await keychain.save(key: Self.keyLastFMUsername, value: username)
-        _ = await keychain.save(key: Self.keyLastFMSessionKey, value: sessionKey)
+        let savedUser = await keychain.save(key: Self.keyLastFMUsername, value: username)
+        let savedSession = await keychain.save(key: Self.keyLastFMSessionKey, value: sessionKey)
+        var savedSecrets = savedUser && savedSession
         if let apiKey, !apiKey.isEmpty {
-            _ = await keychain.save(key: Self.keyLastFMAPIKey, value: apiKey)
+            let savedAPIKey = await keychain.save(key: Self.keyLastFMAPIKey, value: apiKey)
+            savedSecrets = savedSecrets && savedAPIKey
         }
         if let apiSecret, !apiSecret.isEmpty {
-            _ = await keychain.save(key: Self.keyLastFMAPISecret, value: apiSecret)
+            let savedAPISecret = await keychain.save(key: Self.keyLastFMAPISecret, value: apiSecret)
+            savedSecrets = savedSecrets && savedAPISecret
+        }
+
+        guard savedSecrets else {
+            lastFMStatus = .error(message: "Failed to save Last.fm credentials securely.")
+            return
         }
 
         settings.lastFMUsername = username
@@ -459,10 +472,15 @@ final class ScrobbleCoordinator: ObservableObject {
     }
 
     func disconnectLastFM() async {
-        _ = await keychain.delete(key: Self.keyLastFMUsername)
-        _ = await keychain.delete(key: Self.keyLastFMSessionKey)
-        _ = await keychain.delete(key: Self.keyLastFMAPIKey)
-        _ = await keychain.delete(key: Self.keyLastFMAPISecret)
+        let deletedUser = await keychain.delete(key: Self.keyLastFMUsername)
+        let deletedSession = await keychain.delete(key: Self.keyLastFMSessionKey)
+        let deletedKey = await keychain.delete(key: Self.keyLastFMAPIKey)
+        let deletedSecret = await keychain.delete(key: Self.keyLastFMAPISecret)
+
+        guard deletedUser && deletedSession && deletedKey && deletedSecret else {
+            lastFMStatus = .error(message: "Failed to remove saved Last.fm credentials.")
+            return
+        }
 
         settings.lastFMUsername = ""
         settings.isLastFMEnabled = false
@@ -497,8 +515,11 @@ final class ScrobbleCoordinator: ObservableObject {
         listenBrainzStatus = .connecting
         do {
             let (_, username) = try await listenBrainzService.validateToken(token)
-            _ = await keychain.save(key: Self.keyListenBrainzToken, value: token)
-            _ = await keychain.save(key: Self.keyListenBrainzUsername, value: username)
+            let savedToken = await keychain.save(key: Self.keyListenBrainzToken, value: token)
+            let savedUser = await keychain.save(key: Self.keyListenBrainzUsername, value: username)
+            guard savedToken && savedUser else {
+                throw ListenBrainzError.submissionFailed("Failed to save ListenBrainz token securely.")
+            }
 
             settings.listenBrainzUsername = username
             settings.isListenBrainzEnabled = true
@@ -511,8 +532,12 @@ final class ScrobbleCoordinator: ObservableObject {
     }
 
     func disconnectListenBrainz() async {
-        _ = await keychain.delete(key: Self.keyListenBrainzToken)
-        _ = await keychain.delete(key: Self.keyListenBrainzUsername)
+        let deletedToken = await keychain.delete(key: Self.keyListenBrainzToken)
+        let deletedUser = await keychain.delete(key: Self.keyListenBrainzUsername)
+        guard deletedToken && deletedUser else {
+            listenBrainzStatus = .error(message: "Failed to remove saved ListenBrainz token.")
+            return
+        }
 
         settings.listenBrainzUsername = ""
         settings.isListenBrainzEnabled = false

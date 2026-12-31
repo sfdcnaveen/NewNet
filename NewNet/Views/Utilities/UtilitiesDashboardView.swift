@@ -6,29 +6,7 @@ struct UtilitiesDashboardView: View {
     @ObservedObject var settings: AppSettings
     var onOpenSettings: (() -> Void)?
 
-    @ObservedObject private var keepAwake: KeepAwakeService
-    @ObservedObject private var scrollInverter: ScrollInverterService
-    @ObservedObject private var finderCutPaste: FinderCutPasteService
-    @ObservedObject private var quitOnClose: QuitOnCloseService
-    @ObservedObject private var speechTranscription: SpeechTranscriptionService
-    @ObservedObject private var speechModelManager: SpeechModelManager
-    @ObservedObject private var permissionsManager = PermissionsManager.shared
-
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var copiedTranscript = false
-
-    init(coordinator: UtilitiesCoordinator, settings: AppSettings, onOpenSettings: (() -> Void)? = nil) {
-        self.coordinator = coordinator
-        self.settings = settings
-        self.onOpenSettings = onOpenSettings
-        self._keepAwake = ObservedObject(wrappedValue: coordinator.keepAwake)
-        self._scrollInverter = ObservedObject(wrappedValue: coordinator.scrollInverter)
-        self._finderCutPaste = ObservedObject(wrappedValue: coordinator.finderCutPaste)
-        self._quitOnClose = ObservedObject(wrappedValue: coordinator.quitOnClose)
-        self._speechTranscription = ObservedObject(wrappedValue: coordinator.speechTranscription)
-        self._speechModelManager = ObservedObject(wrappedValue: coordinator.speechTranscription.modelManager)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -38,7 +16,7 @@ struct UtilitiesDashboardView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let onOpenSettings = onOpenSettings {
+                if let onOpenSettings {
                     Button {
                         onOpenSettings()
                     } label: {
@@ -51,31 +29,50 @@ struct UtilitiesDashboardView: View {
                 }
             }
 
-            // Accessibility permission banner (only visible if an enabled utility requires accessibility)
-            if !permissionsManager.isAccessibilityGranted && anyAccessibilityFeatureEnabled {
-                accessibilityStatusBanner
-            }
+            UtilitiesAccessibilityBanner(
+                scrollInverter: coordinator.scrollInverter,
+                finderCutPaste: coordinator.finderCutPaste,
+                quitOnClose: coordinator.quitOnClose,
+                speechTranscription: coordinator.speechTranscription
+            )
 
-            // Keep Awake Card
-            keepAwakeCard
+            KeepAwakeCard(keepAwake: coordinator.keepAwake)
 
-            // Speech-to-Text Card
-            speechTranscriptionCard
+            SpeechTranscriptionCard(
+                speechTranscription: coordinator.speechTranscription,
+                speechModelManager: coordinator.speechTranscription.modelManager,
+                onOpenSettings: onOpenSettings
+            )
 
-            // Mouse Scroll Inverter Card
-            scrollInverterCard
+            ScrollInverterCard(
+                scrollInverter: coordinator.scrollInverter,
+                accent: DesignTokens.Colors.adaptiveAccent(for: colorScheme)
+            )
 
-            // Finder Cut & Paste Card
-            finderCutPasteCard
+            FinderCutPasteCard(finderCutPaste: coordinator.finderCutPaste)
 
-            // Quit on Close Card
-            quitOnCloseCard
+            QuitOnCloseCard(quitOnClose: coordinator.quitOnClose)
         }
         .padding(.vertical, 4)
     }
+}
+
+private struct UtilitiesAccessibilityBanner: View {
+    @ObservedObject var scrollInverter: ScrollInverterService
+    @ObservedObject var finderCutPaste: FinderCutPasteService
+    @ObservedObject var quitOnClose: QuitOnCloseService
+    @ObservedObject var speechTranscription: SpeechTranscriptionService
+    @ObservedObject private var permissionsManager = PermissionsManager.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var anyAccessibilityFeatureEnabled: Bool {
         scrollInverter.isEnabled || finderCutPaste.isEnabled || quitOnClose.isEnabled || speechTranscription.isEnabled
+    }
+
+    var body: some View {
+        if !permissionsManager.isAccessibilityGranted && anyAccessibilityFeatureEnabled {
+            accessibilityStatusBanner
+        }
     }
 
     // MARK: - Accessibility Status Banner
@@ -157,21 +154,26 @@ struct UtilitiesDashboardView: View {
         .padding(10)
         .liquidGlassCard(cornerRadius: DesignTokens.Radius.medium, tint: .orange)
     }
+}
 
-    // MARK: - Keep Awake Card
+// MARK: - Isolated Utility Cards
 
-    private var keepAwakeCard: some View {
+private struct KeepAwakeCard: View {
+    @ObservedObject var keepAwake: KeepAwakeService
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         let isAwake = keepAwake.isActive
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                ZStack {
-                    Circle()
-                        .fill(isAwake ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.12))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: isAwake ? "cup.and.saucer.fill" : "cup.and.saucer")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isAwake ? Color.orange : Color.secondary)
-                }
+                CircularSymbolBadge(
+                    systemName: isAwake ? "cup.and.saucer.fill" : "cup.and.saucer",
+                    tint: isAwake ? .orange : .secondary,
+                    size: 28,
+                    iconFont: .system(size: 13, weight: .semibold),
+                    backgroundOpacity: isAwake ? 0.18 : 0.12
+                )
 
                 HStack(spacing: 6) {
                     Text("Keep Awake")
@@ -267,22 +269,24 @@ struct UtilitiesDashboardView: View {
         .padding(12)
         .liquidGlassCard()
     }
+}
 
-    // MARK: - Scroll Inverter Card
+private struct ScrollInverterCard: View {
+    @ObservedObject var scrollInverter: ScrollInverterService
+    @ObservedObject private var permissionsManager = PermissionsManager.shared
+    let accent: Color
 
-    private var scrollInverterCard: some View {
+    var body: some View {
         let isRunning = scrollInverter.isRunning
-        let accent = DesignTokens.Colors.adaptiveAccent(for: colorScheme)
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ZStack {
-                    Circle()
-                        .fill(isRunning ? accent.opacity(0.18) : Color.secondary.opacity(0.12))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "computermouse")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isRunning ? accent : Color.secondary)
-                }
+                CircularSymbolBadge(
+                    systemName: "computermouse",
+                    tint: isRunning ? accent : .secondary,
+                    size: 28,
+                    iconFont: .system(size: 13, weight: .semibold),
+                    backgroundOpacity: isRunning ? 0.18 : 0.12
+                )
 
                 Text("Inverse Mouse Scrolling")
                     .font(.system(size: 13, weight: .semibold))
@@ -296,39 +300,29 @@ struct UtilitiesDashboardView: View {
             }
 
             if (scrollInverter.hasPermissionError || !permissionsManager.isAccessibilityGranted) && scrollInverter.isEnabled {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                    Text("Accessibility permission required")
-                        .font(.system(size: 11))
-                    Spacer()
-                    Button("Grant") {
-                        permissionsManager.requestAccessibility()
-                    }
-                    .buttonStyle(LiquidGlassButtonStyle())
-                }
-                .padding(.top, 4)
+                AccessibilityRequiredNotice(onGrant: { permissionsManager.requestAccessibility() })
             }
         }
         .padding(12)
         .liquidGlassCard()
     }
+}
 
-    // MARK: - Finder Cut & Paste Card
+private struct FinderCutPasteCard: View {
+    @ObservedObject var finderCutPaste: FinderCutPasteService
+    @ObservedObject private var permissionsManager = PermissionsManager.shared
 
-    private var finderCutPasteCard: some View {
+    var body: some View {
         let isRunning = finderCutPaste.isRunning
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ZStack {
-                    Circle()
-                        .fill(isRunning ? Color.purple.opacity(0.18) : Color.secondary.opacity(0.12))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "scissors")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isRunning ? Color.purple : Color.secondary)
-                }
+                CircularSymbolBadge(
+                    systemName: "scissors",
+                    tint: isRunning ? .purple : .secondary,
+                    size: 28,
+                    iconFont: .system(size: 13, weight: .semibold),
+                    backgroundOpacity: isRunning ? 0.18 : 0.12
+                )
 
                 Text("Finder Cut & Paste")
                     .font(.system(size: 13, weight: .semibold))
@@ -354,39 +348,29 @@ struct UtilitiesDashboardView: View {
             }
 
             if (finderCutPaste.hasPermissionError || !permissionsManager.isAccessibilityGranted) && finderCutPaste.isEnabled {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                    Text("Accessibility permission required")
-                        .font(.system(size: 11))
-                    Spacer()
-                    Button("Grant") {
-                        permissionsManager.requestAccessibility()
-                    }
-                    .buttonStyle(LiquidGlassButtonStyle())
-                }
-                .padding(.top, 4)
+                AccessibilityRequiredNotice(onGrant: { permissionsManager.requestAccessibility() })
             }
         }
         .padding(12)
         .liquidGlassCard()
     }
+}
 
-    // MARK: - Quit on Close Card
+private struct QuitOnCloseCard: View {
+    @ObservedObject var quitOnClose: QuitOnCloseService
+    @ObservedObject private var permissionsManager = PermissionsManager.shared
 
-    private var quitOnCloseCard: some View {
+    var body: some View {
         let isEnabled = quitOnClose.isEnabled
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ZStack {
-                    Circle()
-                        .fill(isEnabled ? Color.red.opacity(0.18) : Color.secondary.opacity(0.12))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: "xmark.app")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(isEnabled ? Color.red : Color.secondary)
-                }
+                CircularSymbolBadge(
+                    systemName: "xmark.app",
+                    tint: isEnabled ? .red : .secondary,
+                    size: 28,
+                    iconFont: .system(size: 13, weight: .semibold),
+                    backgroundOpacity: isEnabled ? 0.18 : 0.12
+                )
 
                 Text("Quit on Close")
                     .font(.system(size: 13, weight: .semibold))
@@ -400,28 +384,42 @@ struct UtilitiesDashboardView: View {
             }
 
             if (quitOnClose.hasPermissionError || !permissionsManager.isAccessibilityGranted) && isEnabled {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
-                    Text("Accessibility permission required")
-                        .font(.system(size: 11))
-                    Spacer()
-                    Button("Grant") {
-                        permissionsManager.requestAccessibility()
-                    }
-                    .buttonStyle(LiquidGlassButtonStyle())
-                }
-                .padding(.top, 4)
+                AccessibilityRequiredNotice(onGrant: { permissionsManager.requestAccessibility() })
             }
         }
         .padding(12)
         .liquidGlassCard()
     }
+}
 
-    // MARK: - Speech-to-Text Card
+private struct AccessibilityRequiredNotice: View {
+    let onGrant: () -> Void
 
-    private var speechTranscriptionCard: some View {
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.orange)
+            Text("Accessibility permission required")
+                .font(.system(size: 11))
+            Spacer()
+            Button("Grant", action: onGrant)
+                .buttonStyle(LiquidGlassButtonStyle())
+        }
+        .padding(.top, 4)
+    }
+}
+
+private struct SpeechTranscriptionCard: View {
+    @ObservedObject var speechTranscription: SpeechTranscriptionService
+    @ObservedObject var speechModelManager: SpeechModelManager
+    var onOpenSettings: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var copiedTranscript = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
+
+    var body: some View {
         let isRecording = speechTranscription.phase.isRecording
         let isLoadingModel = speechModelManager.runtimeLoadState.isLoading
         let isTranscribing = speechTranscription.phase.isTranscribing && !isLoadingModel
@@ -441,16 +439,15 @@ struct UtilitiesDashboardView: View {
             .secondary
         }
 
-        return VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                ZStack {
-                    Circle()
-                        .fill(speechTranscription.isEnabled ? badgeColor.opacity(0.18) : Color.secondary.opacity(0.12))
-                        .frame(width: 28, height: 28)
-                    Image(systemName: isRecording ? "mic.fill" : "waveform")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(speechTranscription.isEnabled ? badgeColor : Color.secondary)
-                }
+                CircularSymbolBadge(
+                    systemName: isRecording ? "mic.fill" : "waveform",
+                    tint: speechTranscription.isEnabled ? badgeColor : .secondary,
+                    size: 28,
+                    iconFont: .system(size: 13, weight: .semibold),
+                    backgroundOpacity: speechTranscription.isEnabled ? 0.18 : 0.12
+                )
 
                 HStack(spacing: 6) {
                     Text("Speech-to-Text")
@@ -496,7 +493,10 @@ struct UtilitiesDashboardView: View {
                     Button(copiedTranscript ? "Copied" : "Copy") {
                         speechTranscription.copyLastTranscript()
                         copiedTranscript = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                        copyFeedbackTask?.cancel()
+                        copyFeedbackTask = Task {
+                            try? await Task.sleep(for: .seconds(1.2))
+                            guard !Task.isCancelled else { return }
                             copiedTranscript = false
                         }
                     }
@@ -508,6 +508,10 @@ struct UtilitiesDashboardView: View {
         }
         .padding(12)
         .liquidGlassCard()
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
     }
 
     @ViewBuilder

@@ -35,6 +35,7 @@ final class NetworkSpeedMonitor: ObservableObject {
     private var refreshInterval: TimeInterval = 1
     private var wakeObserver: Any?
     private var processMonitoringEnabled = false
+    private var initialProcessSampleWorkItem: DispatchWorkItem?
     private var lastProcessSampleDate: Date?
     private var lastProcessCounters: [pid_t: NetworkProcessUsage] = [:]
 
@@ -47,6 +48,7 @@ final class NetworkSpeedMonitor: ObservableObject {
     isolated deinit {
         timer?.cancel()
         processTimer?.cancel()
+        initialProcessSampleWorkItem?.cancel()
         #if canImport(AppKit)
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         #endif
@@ -88,6 +90,8 @@ final class NetworkSpeedMonitor: ObservableObject {
         processMonitoringEnabled = enabled
         processTimer?.cancel()
         processTimer = nil
+        initialProcessSampleWorkItem?.cancel()
+        initialProcessSampleWorkItem = nil
         guard enabled else { return }
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/nettop") else {
             isProcessMonitoringAvailable = false
@@ -106,9 +110,11 @@ final class NetworkSpeedMonitor: ObservableObject {
         timer.resume()
 
         if lastProcessCounters.isEmpty {
-            processQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            let item = DispatchWorkItem { [weak self] in
                 Self.triggerProcessSample(on: self)
             }
+            initialProcessSampleWorkItem = item
+            processQueue.asyncAfter(deadline: .now() + 0.5, execute: item)
         }
     }
 
@@ -142,7 +148,10 @@ final class NetworkSpeedMonitor: ObservableObject {
             return NetworkProcessUsage(id: sample.id, name: sample.name, downloadBytesPerSecond: down, uploadBytesPerSecond: up)
         }
         lastProcessSampleDate = now
-        lastProcessCounters = Dictionary(uniqueKeysWithValues: samples.map { ($0.id, $0) })
+        lastProcessCounters = Dictionary(
+            samples.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         if !rates.isEmpty {
             processUsage = Array(rates.sorted { $0.totalBytesPerSecond > $1.totalBytesPerSecond }.prefix(8))
             processMonitoringMessage = nil
@@ -193,18 +202,18 @@ final class NetworkSpeedMonitor: ObservableObject {
         guard sysctl(&mib, 6, nil, &length, nil, 0) == 0, length > 0 else { return nil }
         var buffer = [UInt8](repeating: 0, count: length)
         guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0 else { return nil }
+        let actualLength = min(length, buffer.count)
 
         var perInterface: [String: (received: UInt64, sent: UInt64)] = [:]
         buffer.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
             var offset = 0
             let headerSize = MemoryLayout<if_msghdr>.size
-            while offset + headerSize <= length {
-                let header = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr.self).pointee
+            while offset + headerSize <= actualLength {
+                let header = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
                 let messageLength = Int(header.ifm_msglen)
-                guard messageLength > 0, offset + messageLength <= length else { break }
-                if Int32(header.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= length {
-                    let info = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr2.self).pointee
+                guard messageLength > 0, offset + messageLength <= actualLength else { break }
+                if Int32(header.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= actualLength {
+                    let info = raw.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
                     var nameBuffer = [CChar](repeating: 0, count: Int(IFNAMSIZ))
                     if if_indextoname(UInt32(info.ifm_index), &nameBuffer) != nil {
                         perInterface[String(cString: nameBuffer)] = (info.ifm_data.ifi_ibytes, info.ifm_data.ifi_obytes)
@@ -225,10 +234,16 @@ final class NetworkSpeedMonitor: ObservableObject {
     }
 
     private static func interfaceInfo(from totals: InterfaceTotals) -> [NetworkInterfaceInfo] {
-        let names = Dictionary(uniqueKeysWithValues: (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []).compactMap { interface -> (String, String)? in
-            guard let name = SCNetworkInterfaceGetBSDName(interface) as String?, let display = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String? else { return nil }
-            return (name, display)
-        })
+        let names = Dictionary(
+            (SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []).compactMap { interface -> (String, String)? in
+                guard let name = SCNetworkInterfaceGetBSDName(interface) as String?,
+                      let display = SCNetworkInterfaceGetLocalizedDisplayName(interface) as String? else {
+                    return nil
+                }
+                return (name, display)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         return totals.names.map { name in NetworkInterfaceInfo(id: name, name: name, displayName: names[name] ?? name, isPrimary: name == totals.primaryName) }
     }
 
@@ -244,15 +259,15 @@ final class NetworkSpeedMonitor: ObservableObject {
     }
 
     nonisolated private static func readProcessSamples() -> [NetworkProcessUsage]? {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
-        process.arguments = ["-n", "-P", "-d", "-x", "-t", "external", "-J", "bytes_in,bytes_out", "-L", "1"]
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run(); process.waitUntilExit() } catch { return nil }
-        guard process.terminationStatus == 0 else { return nil }
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        guard let result = ProcessRunner.runSync(
+            executableURL: URL(fileURLWithPath: "/usr/bin/nettop"),
+            arguments: ["-n", "-P", "-d", "-x", "-t", "external", "-J", "bytes_in,bytes_out", "-L", "1"],
+            captureOutput: true
+        ),
+        result.terminationStatus == 0 else {
+            return nil
+        }
+        let output = String(decoding: result.stdout, as: UTF8.self)
         return parseProcessOutput(output)
     }
 

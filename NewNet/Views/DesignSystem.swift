@@ -45,6 +45,30 @@ enum DesignTokens {
     }
 }
 
+private enum GlassStroke {
+    static func width(for contrast: ColorSchemeContrast) -> CGFloat {
+        contrast == .increased ? 1.25 : 0.75
+    }
+
+    static func opaqueBorderColor(
+        tint: Color?,
+        isActive: Bool,
+        contrast: ColorSchemeContrast,
+        activeOpacity: (increased: Double, normal: Double) = (0.90, 0.60),
+        tintOpacity: (increased: Double, normal: Double) = (0.85, 0.50),
+        neutralIncreasedOpacity: Double = 0.35
+    ) -> Color {
+        let isIncreased = contrast == .increased
+        if let tint {
+            return tint.opacity(isIncreased ? tintOpacity.increased : tintOpacity.normal)
+        } else if isActive {
+            return Color.accentColor.opacity(isIncreased ? activeOpacity.increased : activeOpacity.normal)
+        } else {
+            return isIncreased ? Color.primary.opacity(neutralIncreasedOpacity) : Color(nsColor: .separatorColor)
+        }
+    }
+}
+
 // MARK: - Liquid Glass Panel Modifier
 
 struct LiquidGlassPanelModifier: ViewModifier {
@@ -117,7 +141,7 @@ struct LiquidGlassCardModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
+        let strokeWidth = GlassStroke.width(for: contrast)
         
         if reduceTransparency {
             content
@@ -158,13 +182,7 @@ struct LiquidGlassCardModifier: ViewModifier {
     }
 
     private var opaqueBorderColor: Color {
-        if let tint {
-            return tint.opacity(contrast == .increased ? 0.85 : 0.50)
-        } else if isActive {
-            return Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.60)
-        } else {
-            return contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)
-        }
+        GlassStroke.opaqueBorderColor(tint: tint, isActive: isActive, contrast: contrast)
     }
 
     private var strokeGradient: LinearGradient {
@@ -216,7 +234,7 @@ struct LiquidGlassControlModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
+        let strokeWidth = GlassStroke.width(for: contrast)
         
         if reduceTransparency {
             content
@@ -232,9 +250,12 @@ struct LiquidGlassControlModifier: ViewModifier {
                 }
                 .overlay {
                     shape.strokeBorder(
-                        isActive
-                            ? Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.65)
-                            : (contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)),
+                        GlassStroke.opaqueBorderColor(
+                            tint: nil,
+                            isActive: isActive,
+                            contrast: contrast,
+                            activeOpacity: (0.90, 0.65)
+                        ),
                         lineWidth: strokeWidth
                     )
                 }
@@ -276,7 +297,7 @@ struct LiquidGlassPillModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         let shape = Capsule(style: .continuous)
-        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
+        let strokeWidth = GlassStroke.width(for: contrast)
         
         if reduceTransparency {
             content
@@ -320,13 +341,13 @@ struct LiquidGlassPillModifier: ViewModifier {
     }
 
     private var opaquePillBorderColor: Color {
-        if let tint {
-            return tint.opacity(contrast == .increased ? 0.85 : 0.55)
-        } else if isActive {
-            return Color.accentColor.opacity(contrast == .increased ? 0.90 : 0.65)
-        } else {
-            return contrast == .increased ? Color.primary.opacity(0.35) : Color(nsColor: .separatorColor)
-        }
+        GlassStroke.opaqueBorderColor(
+            tint: tint,
+            isActive: isActive,
+            contrast: contrast,
+            activeOpacity: (0.90, 0.65),
+            tintOpacity: (0.85, 0.55)
+        )
     }
 }
 
@@ -350,7 +371,7 @@ struct LiquidGlassButtonStyle: ButtonStyle {
         let resolvedForeground = isProminent
             ? Color.white
             : (tint == .accentColor ? DesignTokens.Colors.adaptiveAccent(for: colorScheme) : (tint ?? Color.primary))
-        let strokeWidth: CGFloat = contrast == .increased ? 1.25 : 0.75
+        let strokeWidth = GlassStroke.width(for: contrast)
 
         Group {
             if isCircular {
@@ -449,24 +470,87 @@ struct LiquidGlassButtonStyle: ButtonStyle {
 // MARK: - Media Control Glyph Button Style
 
 struct MediaControlGlyphButtonStyle: ButtonStyle {
-    @State private var isHovering = false
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                Circle()
-                    .fill(Color.white.opacity(configuration.isPressed ? 0.25 : (isHovering ? 0.16 : 0.0)))
-            )
-            .overlay(
-                Circle()
-                    .strokeBorder(Color.white.opacity(isHovering ? 0.35 : 0.0), lineWidth: 0.75)
-            )
-            .scaleEffect(!reduceMotion && configuration.isPressed ? 0.90 : 1.0)
-            .onHover { isHovering = $0 }
-            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
-            .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
+        GlyphButtonBody(configuration: configuration)
+    }
+
+    private struct GlyphButtonBody: View {
+        let configuration: Configuration
+        @State private var isHovering = false
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let baseColor: Color = colorScheme == .dark ? .white : .primary
+            let fillOpacity: Double = configuration.isPressed ? 0.22 : (isHovering ? 0.14 : 0.0)
+            let borderOpacity: Double = isHovering ? (colorScheme == .dark ? 0.35 : 0.22) : 0.0
+
+            configuration.label
+                .background(
+                    Circle()
+                        .fill(baseColor.opacity(fillOpacity))
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(baseColor.opacity(borderOpacity), lineWidth: 0.75)
+                )
+                .scaleEffect(!reduceMotion && configuration.isPressed ? 0.90 : 1.0)
+                .onHover { isHovering = $0 }
+                .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: isHovering)
+                .animation(reduceMotion ? nil : DesignTokens.Animation.hover, value: configuration.isPressed)
+        }
+    }
+}
+
+// MARK: - Reusable Shared UI Components
+
+/// Circular symbol badge used across cards, utility tiles, and empty/status rows.
+struct CircularSymbolBadge: View {
+    let systemName: String
+    var tint: Color = .accentColor
+    var size: CGFloat = 34
+    var iconFont: Font = .system(size: 14, weight: .semibold)
+    var backgroundOpacity: Double = 0.15
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(backgroundOpacity))
+                .frame(width: size, height: size)
+
+            Image(systemName: systemName)
+                .font(iconFont)
+                .foregroundStyle(tint)
+        }
+    }
+}
+
+/// Inline validation or error banner with optional recovery action.
+struct ValidationErrorBanner: View {
+    let message: String
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: DesignTokens.Spacing.small) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.medium)
+        .padding(.vertical, DesignTokens.Spacing.small)
+        .liquidGlassCard(cornerRadius: DesignTokens.Radius.small, tint: .red)
     }
 }
 
@@ -504,10 +588,6 @@ extension View {
     
     func liquidGlassPill(tint: Color? = nil, isActive: Bool = false) -> some View {
         modifier(LiquidGlassPillModifier(tint: tint, isActive: isActive))
-    }
-    
-    func menuItemBackground() -> some View {
-        modifier(LiquidGlassCardModifier(cornerRadius: DesignTokens.Radius.medium))
     }
 }
 

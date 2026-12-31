@@ -2923,4 +2923,73 @@ final class SpeedTestServiceTests: XCTestCase {
     }
 }
 
+final class HardeningRegressionTests: XCTestCase {
+    func testKeychainVaultDoesNotWipeExistingVaultWhenMasterKeyMissing() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("newnet-keychain-safety-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let serviceName = "com.newnet.test.\(UUID().uuidString)"
+        let manager = KeychainManager(
+            service: serviceName,
+            storageDirectory: tempDir,
+            forceEncryptedFallback: true
+        )
+
+        let saved = await manager.save(key: "api_key", value: "secret-123")
+        XCTAssertTrue(saved)
+
+        let vaultURL = tempDir.appendingPathComponent("vault-v2-\(serviceName).dat")
+        let keyURL = tempDir.appendingPathComponent(".vault-key-\(serviceName)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultURL.path))
+        let originalVaultData = try Data(contentsOf: vaultURL)
+
+        try FileManager.default.removeItem(at: keyURL)
+
+        let freshManager = KeychainManager(
+            service: serviceName,
+            storageDirectory: tempDir,
+            forceEncryptedFallback: true
+        )
+        let loaded = await freshManager.get(key: "api_key")
+        XCTAssertNil(loaded)
+
+        // Saving while an existing vault's master key is unreadable must fail closed rather than overwriting it.
+        let overwriteAttempt = await freshManager.save(key: "other_key", value: "new-secret")
+        XCTAssertFalse(overwriteAttempt)
+        let preservedVaultData = try Data(contentsOf: vaultURL)
+        XCTAssertEqual(preservedVaultData, originalVaultData)
+    }
+
+    func testDiscordSocketPathRejectsRegularFileAndSymlink() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("newnet-discord-sock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let regularFile = tempDir.appendingPathComponent("discord-ipc-0")
+        try Data("not-a-socket".utf8).write(to: regularFile)
+        XCTAssertFalse(DiscordUnixSocketTransport.isSafeSocketPath(regularFile.path))
+
+        let symlinkURL = tempDir.appendingPathComponent("discord-ipc-1")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: regularFile)
+        XCTAssertFalse(DiscordUnixSocketTransport.isSafeSocketPath(symlinkURL.path))
+    }
+
+    func testTimeFormattingPaddingAndRelativeTimestamps() {
+        XCTAssertEqual(TimeFormatting.formatTimestamp(0, padMinutes: true), "00:00")
+        XCTAssertEqual(TimeFormatting.formatTimestamp(72, padMinutes: true), "01:12")
+        XCTAssertEqual(TimeFormatting.formatTimestamp(3735, padMinutes: true), "1:02:15")
+
+        let reference = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(TimeFormatting.relativeTimeString(from: reference.addingTimeInterval(-2), now: reference), "Just now")
+        XCTAssertEqual(TimeFormatting.relativeTimeString(from: reference.addingTimeInterval(-12), now: reference), "12s ago")
+        XCTAssertEqual(TimeFormatting.relativeTimeString(from: reference.addingTimeInterval(-300), now: reference), "5m ago")
+        XCTAssertEqual(TimeFormatting.relativeTimeString(from: reference.addingTimeInterval(-7200), now: reference), "2h ago")
+        XCTAssertEqual(TimeFormatting.relativeTimeString(from: reference.addingTimeInterval(-259_200), now: reference), "3d ago")
+    }
+}
+
+
 

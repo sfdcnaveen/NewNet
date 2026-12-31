@@ -132,7 +132,7 @@ struct NetworkDashboardView: View {
                     } else {
                         ForEach(networkMonitor.processUsage) { process in
                             HStack(spacing: 8) {
-                                ProcessIconView(processID: process.id)
+                                ProcessIconView(processID: process.id, processName: process.name)
                                 Text(process.name)
                                     .font(.system(size: 11, weight: .medium))
                                     .lineLimit(1)
@@ -218,18 +218,25 @@ struct NetworkDashboardView: View {
 }
 
 private struct ProcessIconView: View {
-    private static let cache: NSCache<NSNumber, NSImage> = {
-        let cache = NSCache<NSNumber, NSImage>()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
         cache.countLimit = 64
         return cache
     }()
 
     let processID: pid_t
+    let processName: String
+    @State private var resolvedIcon: NSImage?
+
+    private var cacheKey: String {
+        "\(processID)-\(processName)"
+    }
 
     var body: some View {
+        let displayedIcon = resolvedIcon ?? Self.cache.object(forKey: cacheKey as NSString)
         Group {
-            if let icon = processIcon {
-                Image(nsImage: icon)
+            if let displayedIcon {
+                Image(nsImage: displayedIcon)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
@@ -240,19 +247,17 @@ private struct ProcessIconView: View {
         }
         .frame(width: 18, height: 18)
         .accessibilityHidden(true)
-    }
-
-    private var processIcon: NSImage? {
-        let key = NSNumber(value: processID)
-        if let cached = Self.cache.object(forKey: key) {
-            return cached
+        .task(id: cacheKey) {
+            if let cached = Self.cache.object(forKey: cacheKey as NSString) {
+                resolvedIcon = cached
+                return
+            }
+            let icon = resolveProcessIcon()
+            if let icon {
+                Self.cache.setObject(icon, forKey: cacheKey as NSString)
+            }
+            resolvedIcon = icon
         }
-
-        let resolved = resolveProcessIcon()
-        if let resolved {
-            Self.cache.setObject(resolved, forKey: key)
-        }
-        return resolved
     }
 
     private func resolveProcessIcon() -> NSImage? {

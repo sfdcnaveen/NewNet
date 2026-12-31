@@ -174,11 +174,11 @@ public enum SystemPermissionsHelper {
     public static func resetAccessibilityPermissions() {
         let bundleID = Bundle.main.bundleIdentifier ?? "NihanviBuilds.NewNet"
         DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            process.arguments = ["reset", "Accessibility", bundleID]
-            try? process.run()
-            process.waitUntilExit()
+            _ = ProcessRunner.runSync(
+                executableURL: URL(fileURLWithPath: "/usr/bin/tccutil"),
+                arguments: ["reset", "Accessibility", bundleID],
+                captureOutput: false
+            )
             DispatchQueue.main.async {
                 _ = PermissionsManager.shared.refresh(prompt: false)
             }

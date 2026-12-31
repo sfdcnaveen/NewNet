@@ -1,5 +1,5 @@
-import Foundation
 import AppKit
+import Foundation
 
 struct DetectionResult: Sendable {
     let track: TrackMetadata?
@@ -21,83 +21,46 @@ final class MusicDetectionService: MusicDetectionServiceProtocol {
         let isMusicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
         let isSpotifyRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
 
-        if isMusicRunning {
-            if let result = await Task.detached(priority: .utility, operation: { () -> DetectionResult? in
-                return Self.queryAppleMusic()
-            }).value {
-                return result
-            }
+        if isMusicRunning, let result = await Self.queryAppleMusic() {
+            return result
         }
 
-        if isSpotifyRunning {
-            if let result = await Task.detached(priority: .utility, operation: { () -> DetectionResult? in
-                return Self.querySpotify()
-            }).value {
-                return result
-            }
+        if isSpotifyRunning, let result = await Self.querySpotify() {
+            return result
         }
 
         return DetectionResult(track: nil, state: .stopped, player: .other)
     }
 
     func togglePlayPause(player: MusicPlayerApp? = nil) async {
-        let isMusicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
-        let isSpotifyRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
-
-        await Task.detached(priority: .userInitiated) {
-            if player == .appleMusic && isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to playpause")
-            } else if player == .spotify && isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to playpause")
-            } else if isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to playpause")
-            } else if isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to playpause")
-            }
-        }.value
+        await sendCommand("playpause", player: player)
     }
 
     func nextTrack(player: MusicPlayerApp? = nil) async {
-        let isMusicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
-        let isSpotifyRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
-
-        await Task.detached(priority: .userInitiated) {
-            if player == .appleMusic && isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to next track")
-            } else if player == .spotify && isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to next track")
-            } else if isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to next track")
-            } else if isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to next track")
-            }
-        }.value
+        await sendCommand("next track", player: player)
     }
 
     func previousTrack(player: MusicPlayerApp? = nil) async {
+        await sendCommand("previous track", player: player)
+    }
+
+    private func sendCommand(_ command: String, player: MusicPlayerApp?) async {
         let isMusicRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
         let isSpotifyRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.spotify.client").isEmpty
 
-        await Task.detached(priority: .userInitiated) {
-            if player == .appleMusic && isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to previous track")
-            } else if player == .spotify && isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to previous track")
-            } else if isMusicRunning {
-                Self.executeAppleScript("tell application \"Music\" to previous track")
-            } else if isSpotifyRunning {
-                Self.executeAppleScript("tell application \"Spotify\" to previous track")
-            }
-        }.value
+        let targetApp: String? = {
+            if player == .appleMusic && isMusicRunning { return "Music" }
+            if player == .spotify && isSpotifyRunning { return "Spotify" }
+            if isMusicRunning { return "Music" }
+            if isSpotifyRunning { return "Spotify" }
+            return nil
+        }()
+
+        guard let targetApp else { return }
+        _ = await AppleScriptRunner.execute("tell application \"\(targetApp)\" to \(command)")
     }
 
-    private nonisolated static func executeAppleScript(_ source: String) {
-        guard let script = NSAppleScript(source: source) else { return }
-        var error: NSDictionary?
-        script.executeAndReturnError(&error)
-    }
-
-    private nonisolated static func queryAppleMusic() -> DetectionResult? {
+    private nonisolated static func queryAppleMusic() async -> DetectionResult? {
         let scriptSource = """
         tell application "Music"
             try
@@ -119,12 +82,9 @@ final class MusicDetectionService: MusicDetectionServiceProtocol {
         end tell
         """
 
-        guard let script = NSAppleScript(source: scriptSource) else { return nil }
-        var errorInfo: NSDictionary?
-        let descriptor = script.executeAndReturnError(&errorInfo)
-        if errorInfo != nil { return nil }
-        guard let output = descriptor.stringValue, !output.isEmpty, output != "ERROR" else { return nil }
-
+        guard let output = await AppleScriptRunner.execute(scriptSource), !output.isEmpty, output != "ERROR" else {
+            return nil
+        }
         if output == "STOPPED" {
             return DetectionResult(track: nil, state: .stopped, player: .appleMusic)
         }
@@ -154,7 +114,7 @@ final class MusicDetectionService: MusicDetectionServiceProtocol {
         return DetectionResult(track: track, state: state, player: .appleMusic)
     }
 
-    private nonisolated static func querySpotify() -> DetectionResult? {
+    private nonisolated static func querySpotify() async -> DetectionResult? {
         let scriptSource = """
         tell application "Spotify"
             try
@@ -177,12 +137,9 @@ final class MusicDetectionService: MusicDetectionServiceProtocol {
         end tell
         """
 
-        guard let script = NSAppleScript(source: scriptSource) else { return nil }
-        var errorInfo: NSDictionary?
-        let descriptor = script.executeAndReturnError(&errorInfo)
-        if errorInfo != nil { return nil }
-        guard let output = descriptor.stringValue, !output.isEmpty, output != "ERROR" else { return nil }
-
+        guard let output = await AppleScriptRunner.execute(scriptSource), !output.isEmpty, output != "ERROR" else {
+            return nil
+        }
         if output == "STOPPED" {
             return DetectionResult(track: nil, state: .stopped, player: .spotify)
         }

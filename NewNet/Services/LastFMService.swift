@@ -11,6 +11,11 @@ protocol LastFMServiceProtocol: Sendable {
 final class LastFMService: LastFMServiceProtocol, Sendable {
     static let shared = LastFMService()
 
+    private struct ErrorResponse: Decodable {
+        let error: Int?
+        let message: String?
+    }
+
     private let endpoint = URL(string: "https://ws.audioscrobbler.com/2.0/")!
     private let urlSession: URLSession
 
@@ -32,11 +37,8 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
 
         let (data, response) = try await urlSession.data(from: url)
         if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
-            struct ErrorResponse: Decodable {
-                let error: Int?
-                let message: String?
-            }
-            if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data), let code = err.error, let msg = err.message {
+            if let err = try? HTTPClient.sharedDecoder.decode(ErrorResponse.self, from: data),
+               let code = err.error, let msg = err.message {
                 throw LastFMError.apiError(code: code, message: msg)
             }
             throw LastFMError.serverError("HTTP \(httpResponse.statusCode)")
@@ -48,7 +50,7 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
             let message: String?
         }
 
-        let decoded = try JSONDecoder().decode(TokenResponse.self, from: data)
+        let decoded = try HTTPClient.sharedDecoder.decode(TokenResponse.self, from: data)
         if let error = decoded.error, let msg = decoded.message {
             throw LastFMError.apiError(code: error, message: msg)
         }
@@ -79,7 +81,7 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
             let message: String?
         }
 
-        let decoded = try JSONDecoder().decode(SessionResponse.self, from: data)
+        let decoded = try HTTPClient.sharedDecoder.decode(SessionResponse.self, from: data)
         if let error = decoded.error, let msg = decoded.message {
             throw LastFMError.apiError(code: error, message: msg)
         }
@@ -159,11 +161,8 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
 
         let (data, response) = try await urlSession.data(for: request)
         if let httpResponse = response as? HTTPURLResponse, !(200...299).contains(httpResponse.statusCode) {
-            struct ErrorResponse: Decodable {
-                let error: Int?
-                let message: String?
-            }
-            if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data), let code = err.error, let msg = err.message {
+            if let err = try? HTTPClient.sharedDecoder.decode(ErrorResponse.self, from: data),
+               let code = err.error, let msg = err.message {
                 throw LastFMError.apiError(code: code, message: msg)
             }
             let code = httpResponse.statusCode
@@ -174,11 +173,8 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
     }
 
     private static func validateResponse(data: Data) throws {
-        struct ErrorResponse: Decodable {
-            let error: Int?
-            let message: String?
-        }
-        if let err = try? JSONDecoder().decode(ErrorResponse.self, from: data), let code = err.error, let msg = err.message {
+        if let err = try? HTTPClient.sharedDecoder.decode(ErrorResponse.self, from: data),
+           let code = err.error, let msg = err.message {
             throw LastFMError.apiError(code: code, message: msg)
         }
 
@@ -209,7 +205,7 @@ final class LastFMService: LastFMServiceProtocol, Sendable {
             let scrobbles: ScrobblesBody?
         }
 
-        if let scrobbleRes = try? JSONDecoder().decode(ScrobblesResponse.self, from: data),
+        if let scrobbleRes = try? HTTPClient.sharedDecoder.decode(ScrobblesResponse.self, from: data),
            let scrobbles = scrobbleRes.scrobbles {
             if let attr = scrobbles.attr, (attr.accepted ?? 0) == 0 && (attr.ignored ?? 0) > 0 {
                 let code = scrobbles.scrobble?.ignoredMessage?.code ?? "unknown"

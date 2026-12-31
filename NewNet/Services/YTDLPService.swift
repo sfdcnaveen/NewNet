@@ -207,13 +207,14 @@ nonisolated enum BinaryDownloadVerification {
     private static let allowedHosts: Set<String> = [
         "github.com",
         "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com"
+        "release-assets.githubusercontent.com",
+        "raw.githubusercontent.com"
     ]
 
     nonisolated static func validateTrustedHTTPSURL(_ url: URL) throws {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
-              allowedHosts.contains(host) || host.hasSuffix(".githubusercontent.com") else {
+              allowedHosts.contains(host) else {
             throw YTDLPServiceError.installFailed("Refused binary download from untrusted source.")
         }
     }
@@ -238,12 +239,14 @@ nonisolated enum BinaryDownloadVerification {
     nonisolated static func fetchExpectedSHA256(from checksumURL: URL, assetName: String) async throws -> String {
         try validateTrustedHTTPSURL(checksumURL)
 
+        let delegate = TrustedHostSessionDelegate(allowedHosts: allowedHosts)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
         var request = URLRequest(url: checksumURL)
         request.setValue("NewNet", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200..<300).contains(httpResponse.statusCode),
-              let content = String(data: data, encoding: .utf8) else {
+        let (data, _) = try await HTTPClient.data(for: request, session: session)
+        guard let content = String(data: data, encoding: .utf8) else {
             throw YTDLPServiceError.installFailed("Unable to verify checksum manifest.")
         }
 
@@ -266,19 +269,29 @@ nonisolated enum BinaryDownloadVerification {
     }
 }
 
-actor YTDLPInstaller {
+actor ManagedBinaryInstaller {
+    private let binaryName: String
+    private let markerFileName: String
+    private let checksumAssetName: String?
     private let fileManager = FileManager.default
     private var installTask: Task<URL, Error>?
+
+    init(binaryName: String, markerFileName: String, checksumAssetName: String? = nil) {
+        self.binaryName = binaryName
+        self.markerFileName = markerFileName
+        self.checksumAssetName = checksumAssetName
+    }
 
     func ensureInstalled(
         targetURL: URL,
         downloadURL: URL,
-        checksumURL: URL?,
-        pinnedSHA256: String?,
+        checksumURL: URL? = nil,
+        pinnedSHA256: String? = nil,
         releaseTag: String,
         force: Bool = false
     ) async throws -> URL {
         if !force,
+           releaseTag != "latest",
            fileManager.isExecutableFile(atPath: targetURL.path(percentEncoded: false)),
            installedReleaseTag(for: targetURL) == releaseTag
         {
@@ -289,6 +302,8 @@ actor YTDLPInstaller {
             return try await installTask.value
         }
 
+        let binaryName = self.binaryName
+        let checksumAssetName = self.checksumAssetName ?? binaryName
         let task = Task<URL, Error> {
             try BinaryDownloadVerification.validateTrustedHTTPSURL(downloadURL)
 
@@ -296,42 +311,54 @@ actor YTDLPInstaller {
             if let checksumURL {
                 expectedDigest = try await BinaryDownloadVerification.fetchExpectedSHA256(
                     from: checksumURL,
-                    assetName: "yt-dlp_macos"
+                    assetName: checksumAssetName
                 )
             } else if let pinnedSHA256 {
                 expectedDigest = pinnedSHA256.lowercased()
             } else {
-                throw YTDLPServiceError.installFailed("Missing integrity checksum for yt-dlp.")
+                throw YTDLPServiceError.installFailed("Missing integrity checksum for \(binaryName).")
             }
 
             let parentDirectory = targetURL.deletingLastPathComponent()
             try self.fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
 
-            let (temporaryURL, response) = try await URLSession.shared.download(from: downloadURL)
+            let delegate = TrustedHostSessionDelegate(allowedHosts: [
+                "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+                "raw.githubusercontent.com"
+            ])
+            let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+
+            let (temporaryURL, response) = try await session.download(from: downloadURL)
             defer { try? self.fileManager.removeItem(at: temporaryURL) }
 
             if let httpResponse = response as? HTTPURLResponse,
                !(200..<300).contains(httpResponse.statusCode) {
-                throw YTDLPServiceError.installFailed("Unexpected HTTP status \(httpResponse.statusCode) downloading yt-dlp.")
+                throw YTDLPServiceError.installFailed("Unexpected HTTP status \(httpResponse.statusCode) downloading \(binaryName).")
             }
 
             let actualDigest = try BinaryDownloadVerification.sha256Hex(ofFileAt: temporaryURL)
             guard actualDigest == expectedDigest else {
-                throw YTDLPServiceError.installFailed("Checksum verification failed for yt-dlp.")
+                throw YTDLPServiceError.installFailed("Checksum verification failed for \(binaryName).")
             }
 
             if self.fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
-                try self.fileManager.removeItem(at: targetURL)
+                _ = try self.fileManager.replaceItemAt(targetURL, withItemAt: temporaryURL)
+            } else {
+                try self.fileManager.moveItem(at: temporaryURL, to: targetURL)
             }
 
-            try self.fileManager.moveItem(at: temporaryURL, to: targetURL)
             let path = targetURL.path(percentEncoded: false)
             try self.fileManager.setAttributes(
                 [.posixPermissions: NSNumber(value: Int16(0o755))],
                 ofItemAtPath: path
             )
 
-            try releaseTag.write(to: self.versionMarkerURL(for: targetURL), atomically: true, encoding: .utf8)
+            if releaseTag != "latest" {
+                try releaseTag.write(to: self.versionMarkerURL(for: targetURL), atomically: true, encoding: .utf8)
+            }
 
             return targetURL
         }
@@ -354,90 +381,7 @@ actor YTDLPInstaller {
     }
 
     private func versionMarkerURL(for targetURL: URL) -> URL {
-        targetURL.deletingLastPathComponent().appendingPathComponent(".ytdlp-release")
-    }
-}
-
-actor FFmpegInstaller {
-    private let fileManager = FileManager.default
-    private var installTask: Task<URL, Error>?
-
-    func ensureInstalled(
-        targetURL: URL,
-        downloadURL: URL,
-        expectedSHA256: String,
-        releaseTag: String,
-        force: Bool = false
-    ) async throws -> URL {
-        if !force,
-           fileManager.isExecutableFile(atPath: targetURL.path(percentEncoded: false)),
-           installedReleaseTag(for: targetURL) == releaseTag
-        {
-            return targetURL
-        }
-
-        if let installTask {
-            return try await installTask.value
-        }
-
-        let task = Task<URL, Error> {
-            try BinaryDownloadVerification.validateTrustedHTTPSURL(downloadURL)
-
-            let parentDirectory = targetURL.deletingLastPathComponent()
-            try self.fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
-
-            let (temporaryURL, response) = try await URLSession.shared.download(from: downloadURL)
-            defer { try? self.fileManager.removeItem(at: temporaryURL) }
-
-            if let httpResponse = response as? HTTPURLResponse,
-               !(200..<300).contains(httpResponse.statusCode) {
-                throw YTDLPServiceError.installFailed("Unexpected HTTP status \(httpResponse.statusCode) downloading ffmpeg.")
-            }
-
-            let actualDigest = try BinaryDownloadVerification.sha256Hex(ofFileAt: temporaryURL)
-            guard actualDigest == expectedSHA256.lowercased() else {
-                throw YTDLPServiceError.installFailed("Checksum verification failed for ffmpeg.")
-            }
-
-            if self.fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
-                try self.fileManager.removeItem(at: targetURL)
-            }
-
-            try self.fileManager.moveItem(at: temporaryURL, to: targetURL)
-            let path = targetURL.path(percentEncoded: false)
-            try self.fileManager.setAttributes(
-                [.posixPermissions: NSNumber(value: Int16(0o755))],
-                ofItemAtPath: path
-            )
-
-            try releaseTag.write(
-                to: self.versionMarkerURL(for: targetURL),
-                atomically: true,
-                encoding: .utf8
-            )
-
-            return targetURL
-        }
-
-        installTask = task
-
-        do {
-            let result = try await task.value
-            installTask = nil
-            return result
-        } catch {
-            installTask = nil
-            throw error
-        }
-    }
-
-    private func installedReleaseTag(for targetURL: URL) -> String? {
-        try? String(contentsOf: versionMarkerURL(for: targetURL), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func versionMarkerURL(for targetURL: URL) -> URL {
-        targetURL.deletingLastPathComponent().appendingPathComponent(".ffmpeg-release")
+        targetURL.deletingLastPathComponent().appendingPathComponent(markerFileName)
     }
 }
 
@@ -537,8 +481,15 @@ final class YTDLPService {
         ].compactMap { $0 }
     }
 
-    private static let installer = YTDLPInstaller()
-    private static let ffmpegInstaller = FFmpegInstaller()
+    private static let installer = ManagedBinaryInstaller(
+        binaryName: "yt-dlp",
+        markerFileName: ".ytdlp-release",
+        checksumAssetName: "yt-dlp_macos"
+    )
+    private static let ffmpegInstaller = ManagedBinaryInstaller(
+        binaryName: "ffmpeg",
+        markerFileName: ".ffmpeg-release"
+    )
 
     private struct LatestRelease: Decodable {
         let tagName: String
@@ -648,8 +599,9 @@ final class YTDLPService {
         let candidatePaths = [settings.ytDLPPath.trimmingCharacters(in: .whitespacesAndNewlines)] + Self.commonBinaryPaths
 
         for path in candidatePaths where !path.isEmpty {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                return URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: path)
+            if ProcessRunner.isSafeExecutable(at: url) {
+                return url
             }
         }
 
@@ -658,8 +610,11 @@ final class YTDLPService {
 
     func ensureInstalled(settings: AppSettings) async throws -> URL {
         let customPath = settings.ytDLPPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !customPath.isEmpty, FileManager.default.isExecutableFile(atPath: customPath) {
-            return URL(fileURLWithPath: customPath)
+        if !customPath.isEmpty {
+            let customURL = URL(fileURLWithPath: customPath)
+            if ProcessRunner.isSafeExecutable(at: customURL) {
+                return customURL
+            }
         }
 
         if let installedURL = resolvedBinaryURL(settings: settings) {
@@ -811,15 +766,12 @@ final class YTDLPService {
     private func latestRelease() async throws -> LatestRelease {
         var request = URLRequest(url: URL(string: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")!)
         request.setValue("NewNet", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, (200..<300).contains(httpResponse.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        return try JSONDecoder().decode(LatestRelease.self, from: data)
+        let (data, _) = try await HTTPClient.data(for: request)
+        return try HTTPClient.sharedDecoder.decode(LatestRelease.self, from: data)
     }
 
     func ensureFFmpegInstalled() async throws -> URL {
-        if let binaryURL = resolvedExternalOrBundledFFmpegURL() {
+        if let binaryURL = resolvedBundledOrManagedFFmpegURL() {
             return binaryURL
         }
 
@@ -829,10 +781,13 @@ final class YTDLPService {
             return try await Self.ffmpegInstaller.ensureInstalled(
                 targetURL: targetURL,
                 downloadURL: downloadInfo.url,
-                expectedSHA256: downloadInfo.sha256,
+                pinnedSHA256: downloadInfo.sha256,
                 releaseTag: Self.ffmpegReleaseTag
             )
         } catch {
+            if let fallbackURL = resolvedFFmpegURL() {
+                return fallbackURL
+            }
             throw YTDLPServiceError.installFailed(
                 "NewNet could not automatically install and verify ffmpeg. Check your connection and try again."
             )
@@ -841,19 +796,21 @@ final class YTDLPService {
 
     func resolvedFFmpegURL() -> URL? {
         for path in Self.commonFFmpegPaths where !path.isEmpty {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                return URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: path)
+            if ProcessRunner.isSafeExecutable(at: url) {
+                return url
             }
         }
 
         return nil
     }
 
-    private func resolvedExternalOrBundledFFmpegURL() -> URL? {
-        let managedPath = Self.optionalManagedFFmpegURL?.path(percentEncoded: false)
-        for path in Self.commonFFmpegPaths where !path.isEmpty && path != managedPath {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                return URL(fileURLWithPath: path)
+    private func resolvedBundledOrManagedFFmpegURL() -> URL? {
+        let trustedPaths = Self.bundledFFmpegCandidates + [Self.optionalManagedFFmpegURL?.path(percentEncoded: false)].compactMap { $0 }
+        for path in trustedPaths where !path.isEmpty {
+            let url = URL(fileURLWithPath: path)
+            if ProcessRunner.isSafeExecutable(at: url) {
+                return url
             }
         }
 
@@ -918,9 +875,9 @@ final class YTDLPService {
 
     private func resolveRedditMedia(from redditURL: URL) async -> ResolvedRedditMedia? {
         let canonicalURL = await resolveCanonicalRedditURL(from: redditURL)
-        let canonicalString = canonicalURL.absoluteString
-        guard let encoded = canonicalString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let infoURL = URL(string: "https://rapidsave.com/info?url=\(encoded)") else {
+        var components = URLComponents(string: "https://rapidsave.com/info")
+        components?.queryItems = [URLQueryItem(name: "url", value: canonicalURL.absoluteString)]
+        guard let infoURL = components?.url else {
             return nil
         }
 
@@ -1259,6 +1216,7 @@ final class YTDLPService {
             arguments += cookieArgs
         }
 
+        arguments.append("--")
         arguments.append(item.sourceURL.absoluteString)
         return arguments
     }

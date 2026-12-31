@@ -2,11 +2,12 @@ import AppKit
 import Combine
 import CoreGraphics
 import XCTest
+import zlib
 @testable import NewNet
 
 private actor MockSpeechEngine: SpeechEngineProtocol {
     var downloadCallCount = 0
-    var prepareTokenizerCallCount = 0
+    var prepareAssetsCallCount = 0
     var loadCallCount = 0
     var transcribeCallCount = 0
     var unloadCallCount = 0
@@ -14,21 +15,20 @@ private actor MockSpeechEngine: SpeechEngineProtocol {
     var maxConcurrentLoadedCount = 0
     var lastPrewarmFlag: Bool?
     var downloadDelayNanoseconds: UInt64 = 0
-    var prepareTokenizerDelayNanoseconds: UInt64 = 0
+    var prepareAssetsDelayNanoseconds: UInt64 = 0
     var loadDelayNanoseconds: UInt64 = 0
     var transcribeDelayNanoseconds: UInt64 = 0
     var shouldFailLoad = false
-    var shouldFailTokenizer = false
-    var shouldSkipTokenizerFileCreation = false
-    var shouldKeepTokenizerOptionalForLocalMocks = false
+    var shouldFailPrepareAssets = false
+    var shouldSkipModelAssetCreation = false
     var transcriptToReturn = "Hello world"
 
     func setDownloadDelay(_ ns: UInt64) {
         downloadDelayNanoseconds = ns
     }
 
-    func setPrepareTokenizerDelay(_ ns: UInt64) {
-        prepareTokenizerDelayNanoseconds = ns
+    func setPrepareAssetsDelay(_ ns: UInt64) {
+        prepareAssetsDelayNanoseconds = ns
     }
 
     func setLoadDelay(_ ns: UInt64) {
@@ -43,12 +43,12 @@ private actor MockSpeechEngine: SpeechEngineProtocol {
         shouldFailLoad = value
     }
 
-    func setShouldFailTokenizer(_ value: Bool) {
-        shouldFailTokenizer = value
+    func setShouldFailPrepareAssets(_ value: Bool) {
+        shouldFailPrepareAssets = value
     }
 
-    func setShouldSkipTokenizerFileCreation(_ value: Bool) {
-        shouldSkipTokenizerFileCreation = value
+    func setShouldSkipModelAssetCreation(_ value: Bool) {
+        shouldSkipModelAssetCreation = value
     }
 
     func downloadModel(
@@ -63,32 +63,30 @@ private actor MockSpeechEngine: SpeechEngineProtocol {
         }
         try Task.checkCancellation()
 
-        let modelFolder = storageDirectory
-            .appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(spec.id)", isDirectory: true)
-        for component in ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc"] {
-            let componentDir = modelFolder.appendingPathComponent(component, isDirectory: true)
-            try FileManager.default.createDirectory(at: componentDir, withIntermediateDirectories: true)
-            try Data("mock-weights".utf8).write(to: componentDir.appendingPathComponent("model.bin"))
+        let modelFolder = SpeechModelManager.modelFolderURL(for: spec, in: storageDirectory)
+        try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
+        for archive in ["\(spec.modelFileName).gz", "\(spec.vadFileName).gz", "\(spec.paragrapherFileName).gz"] {
+            try Data("mock-gz".utf8).write(to: modelFolder.appendingPathComponent(archive))
         }
         onProgress(1.0)
         return modelFolder
     }
 
-    func prepareTokenizer(spec: SpeechModelSpec, storageDirectory: URL) async throws {
-        prepareTokenizerCallCount += 1
-        if prepareTokenizerDelayNanoseconds > 0 {
-            try await Task.sleep(nanoseconds: prepareTokenizerDelayNanoseconds)
+    func prepareModelAssets(spec: SpeechModelSpec, storageDirectory: URL) async throws {
+        prepareAssetsCallCount += 1
+        if prepareAssetsDelayNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: prepareAssetsDelayNanoseconds)
         }
         try Task.checkCancellation()
-        if shouldFailTokenizer {
-            throw NSError(domain: "MockSpeechEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Tokenizer download failed"])
+        if shouldFailPrepareAssets {
+            throw NSError(domain: "MockSpeechEngine", code: 2, userInfo: [NSLocalizedDescriptionKey: "Asset unpacking failed"])
         }
-        if !shouldSkipTokenizerFileCreation {
-            let tokenizerDir = storageDirectory
-                .appendingPathComponent("models/openai/whisper-large-v3", isDirectory: true)
-            try FileManager.default.createDirectory(at: tokenizerDir, withIntermediateDirectories: true)
-            try Data("{\"version\":\"1.0\"}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer.json"))
-            try Data("{}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer_config.json"))
+        if !shouldSkipModelAssetCreation {
+            let modelFolder = SpeechModelManager.modelFolderURL(for: spec, in: storageDirectory)
+            try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
+            for asset in [spec.modelFileName, spec.vadFileName, spec.paragrapherFileName] {
+                try Data("mock-weights".utf8).write(to: modelFolder.appendingPathComponent(asset))
+            }
         }
     }
 
@@ -194,16 +192,16 @@ final class SpeechTranscriptionTests: XCTestCase {
         try await super.tearDown()
     }
 
-    func testSingleWhisperLargeV3TurboModelSpecAndNotBundled() {
-        let spec = SpeechModelSpec.whisperLargeV3Turbo
-        XCTAssertEqual(spec.id, "openai_whisper-large-v3-v20240930_turbo_632MB")
-        XCTAssertEqual(spec.displayName, "Whisper Large v3 Turbo")
+    func testSingleTinyASREnglishModelSpecAndNotBundled() {
+        let spec = SpeechModelSpec.tinyASREnglish
+        XCTAssertEqual(spec.id, "en-es-it-pt")
+        XCTAssertEqual(spec.displayName, "TinyASR (English)")
         XCTAssertEqual(spec.languageCode, "en")
         XCTAssertEqual(spec.languageDisplayName, "English only")
 
-        // Ensure no Whisper model is bundled inside the app bundle
+        // Ensure no TinyASR model is bundled inside the app bundle
         if let resourceURL = Bundle.main.resourceURL {
-            XCTAssertNil(SpeechModelManager.locateModelFolder(in: resourceURL))
+            XCTAssertNil(SpeechModelManager.locateModelFolder(in: resourceURL, spec: spec))
         }
     }
 
@@ -377,28 +375,23 @@ final class SpeechTranscriptionTests: XCTestCase {
     }
 
     func testModelManagerDiskDetectionAndDeletion() throws {
+        let spec = SpeechModelSpec.tinyASREnglish
         let manager = SpeechModelManager(storageDirectoryURL: tempRootDir)
         XCTAssertEqual(manager.modelState, .notDownloaded)
         XCTAssertFalse(manager.isModelReady)
 
-        // Simulate downloaded CoreML model folder without tokenizer -> not ready yet
-        let modelFolder = tempRootDir
-            .appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(SpeechModelSpec.whisperLargeV3Turbo.id)", isDirectory: true)
-        for component in ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc"] {
-            let componentDir = modelFolder.appendingPathComponent(component, isDirectory: true)
-            try FileManager.default.createDirectory(at: componentDir, withIntermediateDirectories: true)
-            try Data("mock-weights".utf8).write(to: componentDir.appendingPathComponent("model.bin"))
-        }
+        // Simulate partial TinyASR folder missing Silero VAD -> not ready yet
+        let modelFolder = SpeechModelManager.modelFolderURL(for: spec, in: tempRootDir)
+        try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
+        try Data("mock-tzf".utf8).write(to: modelFolder.appendingPathComponent(spec.modelFileName))
 
         manager.refreshModelStateFromDisk()
         XCTAssertFalse(manager.isModelReady)
         XCTAssertNil(manager.findDownloadedModelFolder())
 
-        // Add verified tokenizer files -> now ready on disk
-        let tokenizerDir = tempRootDir.appendingPathComponent("models/openai/whisper-large-v3", isDirectory: true)
-        try FileManager.default.createDirectory(at: tokenizerDir, withIntermediateDirectories: true)
-        try Data("{\"version\":\"1.0\"}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer.json"))
-        try Data("{}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer_config.json"))
+        // Add VAD + paragrapher files -> now ready on disk
+        try Data("mock-vad".utf8).write(to: modelFolder.appendingPathComponent(spec.vadFileName))
+        try Data("mock-tpar".utf8).write(to: modelFolder.appendingPathComponent(spec.paragrapherFileName))
 
         manager.refreshModelStateFromDisk()
         XCTAssertTrue(manager.isModelReady)
@@ -414,6 +407,22 @@ final class SpeechTranscriptionTests: XCTestCase {
         XCTAssertFalse(manager.isModelReady)
         XCTAssertEqual(manager.modelState, .notDownloaded)
         XCTAssertNil(manager.findDownloadedModelFolder())
+    }
+
+    func testTinyASRTranscriptFormatterJoinsWordsAndParagraphsCleanly() {
+        let chunk1 = [
+            TinyASRWord(text: "Hello", start: 0.1, end: 0.4, join: nil),
+            TinyASRWord(text: "world.", start: 0.45, end: 0.8, join: nil),
+            TinyASRWord(text: "\n\n", start: 0.8, end: 0.8, join: true)
+        ]
+        let chunk2 = [
+            TinyASRWord(text: "Next", start: 1.0, end: 1.3, join: nil),
+            TinyASRWord(text: "line", start: 1.35, end: 1.6, join: nil),
+            TinyASRWord(text: "!", start: 1.6, end: 1.7, join: true)
+        ]
+
+        let formatted = TinyASRTranscriptFormatter.format(chunks: [chunk1, chunk2])
+        XCTAssertEqual(formatted, "Hello world.\n\nNext line!")
     }
 
     func testTranscriptOutputCleanerStripsArtifactsAndNormalizesSpacing() {
@@ -451,7 +460,7 @@ final class SpeechTranscriptionTests: XCTestCase {
         settings.speechTranscriptionEnabled = true
         service.toggleTranscription()
         if case .error(let message) = service.phase {
-            XCTAssertTrue(message.contains("Whisper Large v3 Turbo"))
+            XCTAssertTrue(message.contains(modelManager.spec.displayName))
         } else {
             XCTFail("Expected .error when model is not downloaded")
         }
@@ -757,7 +766,7 @@ final class SpeechTranscriptionTests: XCTestCase {
         XCTAssertEqual(manager.runtimeLoadState, .loaded)
     }
 
-    func testDownloadVerifiesTokenizerAndDoesNotLoadLargeModelWhenKeepReadyOff() async throws {
+    func testDownloadVerifiesAssetsAndDoesNotLoadModelWhenKeepReadyOff() async throws {
         let engine = MockSpeechEngine()
         let recorder = MockAudioRecorder()
         let settings = AppSettings(defaults: testDefaults)
@@ -779,16 +788,16 @@ final class SpeechTranscriptionTests: XCTestCase {
 
         XCTAssertTrue(manager.isModelReady)
         XCTAssertEqual(manager.runtimeLoadState, .unloaded)
-        let tokenizerCalls = await engine.prepareTokenizerCallCount
+        let prepareCalls = await engine.prepareAssetsCallCount
         let loadCalls = await engine.loadCallCount
-        XCTAssertEqual(tokenizerCalls, 1)
+        XCTAssertEqual(prepareCalls, 1)
         XCTAssertEqual(loadCalls, 0)
 
-        // Missing tokenizer files after preparation should fail verification instead of marking Ready
-        let engineMissingTokenizer = MockSpeechEngine()
-        await engineMissingTokenizer.setShouldSkipTokenizerFileCreation(true)
-        let missingDir = tempRootDir.appendingPathComponent("missing-tokenizer", isDirectory: true)
-        let failingManager = SpeechModelManager(storageDirectoryURL: missingDir, engine: engineMissingTokenizer)
+        // Missing unpacked model assets after preparation should fail verification instead of marking Ready
+        let engineMissingAssets = MockSpeechEngine()
+        await engineMissingAssets.setShouldSkipModelAssetCreation(true)
+        let missingDir = tempRootDir.appendingPathComponent("missing-assets", isDirectory: true)
+        let failingManager = SpeechModelManager(storageDirectoryURL: missingDir, engine: engineMissingAssets)
         failingManager.downloadModel()
         try await Task.sleep(nanoseconds: 80_000_000)
 
@@ -796,7 +805,7 @@ final class SpeechTranscriptionTests: XCTestCase {
         if case .failed = failingManager.modelState {
             // Expected verification failure
         } else {
-            XCTFail("Expected .failed when tokenizer files are missing")
+            XCTFail("Expected .failed when unpacked model assets are missing")
         }
     }
 
@@ -822,17 +831,17 @@ final class SpeechTranscriptionTests: XCTestCase {
 
         XCTAssertTrue(manager.isModelReady)
         XCTAssertEqual(manager.runtimeLoadState, .loaded)
-        let tokenizerCalls = await engine.prepareTokenizerCallCount
+        let prepareCalls = await engine.prepareAssetsCallCount
         let loadCalls = await engine.loadCallCount
         let prewarmUsed = await engine.lastPrewarmFlag
-        XCTAssertEqual(tokenizerCalls, 1)
+        XCTAssertEqual(prepareCalls, 1)
         XCTAssertEqual(loadCalls, 1)
         XCTAssertEqual(prewarmUsed, true)
     }
 
     func testCancelDuringPreparingStopsAndCleansUp() async throws {
         let engine = MockSpeechEngine()
-        await engine.setPrepareTokenizerDelay(250_000_000)
+        await engine.setPrepareAssetsDelay(250_000_000)
         let manager = SpeechModelManager(storageDirectoryURL: tempRootDir, engine: engine)
 
         manager.downloadModel()
@@ -849,7 +858,7 @@ final class SpeechTranscriptionTests: XCTestCase {
     func testSettingsChangesDuringDownloadAndPreparationDoNotCancelOrDelete() async throws {
         let engine = MockSpeechEngine()
         await engine.setDownloadDelay(100_000_000)
-        await engine.setPrepareTokenizerDelay(100_000_000)
+        await engine.setPrepareAssetsDelay(100_000_000)
         let recorder = MockAudioRecorder()
         let settings = AppSettings(defaults: testDefaults)
         settings.speechAutoPasteEnabled = false
@@ -1073,19 +1082,92 @@ final class SpeechTranscriptionTests: XCTestCase {
         XCTAssertTrue(playbackController.resumedSources.isEmpty)
     }
 
-    private func createMockModelFiles() throws {
-        let modelFolder = tempRootDir
-            .appendingPathComponent("models/argmaxinc/whisperkit-coreml/\(SpeechModelSpec.whisperLargeV3Turbo.id)", isDirectory: true)
-        for component in ["AudioEncoder.mlmodelc", "MelSpectrogram.mlmodelc", "TextDecoder.mlmodelc"] {
-            let componentDir = modelFolder.appendingPathComponent(component, isDirectory: true)
-            try FileManager.default.createDirectory(at: componentDir, withIntermediateDirectories: true)
-            try Data("mock-weights".utf8).write(to: componentDir.appendingPathComponent("model.bin"))
+    func testSpeechAssetVerificationDetectsMismatch() throws {
+        let fileURL = tempRootDir.appendingPathComponent("asset.bin")
+        try Data("tinyasr-test-payload".utf8).write(to: fileURL)
+        let actualSHA = try SpeechAssetVerification.sha256Hex(ofFileAt: fileURL)
+        try SpeechAssetVerification.verifyFile(at: fileURL, expectedSHA256: actualSHA, label: "asset.bin")
+
+        XCTAssertThrowsError(
+            try SpeechAssetVerification.verifyFile(
+                at: fileURL,
+                expectedSHA256: String(repeating: "0", count: 64),
+                label: "asset.bin"
+            )
+        ) { error in
+            guard case SpeechModelError.integrityCheckFailed = error else {
+                XCTFail("Expected integrityCheckFailed, got \(error)")
+                return
+            }
         }
-        let tokenizerDir = tempRootDir
-            .appendingPathComponent("models/openai/whisper-large-v3", isDirectory: true)
-        try FileManager.default.createDirectory(at: tokenizerDir, withIntermediateDirectories: true)
-        try Data("{\"version\":\"1.0\"}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer.json"))
-        try Data("{}".utf8).write(to: tokenizerDir.appendingPathComponent("tokenizer_config.json"))
+    }
+
+    func testGzipDecompressorEnforcesMaxOutputBytesLimit() throws {
+        let uncompressed = Data(repeating: 0x41, count: 4096)
+        let compressed = gzipCompress(uncompressed)
+        let sourceURL = tempRootDir.appendingPathComponent("oversize.bin.gz")
+        let destURL = tempRootDir.appendingPathComponent("oversize.bin")
+        try compressed.write(to: sourceURL)
+
+        XCTAssertThrowsError(
+            try GzipDecompressor.decompressFile(at: sourceURL, to: destURL, maxOutputBytes: 512)
+        ) { error in
+            guard case SpeechModelError.decompressionFailed = error else {
+                XCTFail("Expected decompressionFailed, got \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destURL.path))
+    }
+
+    private func gzipCompress(_ input: Data) -> Data {
+        var stream = z_stream()
+        let initStatus = deflateInit2_(
+            &stream,
+            Z_DEFAULT_COMPRESSION,
+            Z_DEFLATED,
+            15 + 16,
+            8,
+            Z_DEFAULT_STRATEGY,
+            ZLIB_VERSION,
+            Int32(MemoryLayout<z_stream>.size)
+        )
+        XCTAssertEqual(initStatus, Z_OK)
+        defer { deflateEnd(&stream) }
+
+        var output = Data()
+        let chunkSize = 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        input.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.bindMemory(to: Bytef.self).baseAddress else { return }
+            stream.next_in = UnsafeMutablePointer(mutating: base)
+            stream.avail_in = uInt(input.count)
+
+            var status: Int32 = Z_OK
+            repeat {
+                let produced = buffer.withUnsafeMutableBufferPointer { outPtr -> Int in
+                    stream.next_out = outPtr.baseAddress
+                    stream.avail_out = uInt(chunkSize)
+                    status = deflate(&stream, Z_FINISH)
+                    return chunkSize - Int(stream.avail_out)
+                }
+                if produced > 0 {
+                    output.append(contentsOf: buffer.prefix(produced))
+                }
+            } while status == Z_OK
+            XCTAssertEqual(status, Z_STREAM_END)
+        }
+        return output
+    }
+
+    private func createMockModelFiles() throws {
+        let spec = SpeechModelSpec.tinyASREnglish
+        let modelFolder = SpeechModelManager.modelFolderURL(for: spec, in: tempRootDir)
+        try FileManager.default.createDirectory(at: modelFolder, withIntermediateDirectories: true)
+        for asset in [spec.modelFileName, spec.vadFileName, spec.paragrapherFileName] {
+            try Data("mock-weights".utf8).write(to: modelFolder.appendingPathComponent(asset))
+        }
     }
 }
 
