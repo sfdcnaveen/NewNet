@@ -107,10 +107,8 @@ final class ScreenshotClipboardMonitor {
         self.onScreenshotCaptured = onScreenshotCaptured
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            stop()
-        }
+    isolated deinit {
+        stop()
     }
 
     var isRunning: Bool {
@@ -170,11 +168,12 @@ final class ScreenshotClipboardMonitor {
         }
 
         isMonitoring = false
+        currentDirectory = nil
     }
 
     /// Scans the watched directory immediately for new screenshot files.
     func scanNow() {
-        guard let dirURL = currentDirectory ?? watchedDirectoryOverride else { return }
+        guard isMonitoring, let dirURL = currentDirectory ?? watchedDirectoryOverride else { return }
         let prefix = currentCustomPrefix ?? customPrefixOverride
 
         let fm = FileManager.default

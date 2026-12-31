@@ -99,7 +99,7 @@ struct SpeechTranscriptionSettingsSection: View {
                     }
                     .buttonStyle(LiquidGlassButtonStyle(tint: .red, cornerRadius: DesignTokens.Radius.chip))
                     .controlSize(.small)
-                    .accessibilityLabel("Delete Whisper Large v3 Turbo model")
+                    .accessibilityLabel("Delete \(modelManager.spec.displayName) model")
                 }
             }
         }
@@ -118,7 +118,6 @@ struct SpeechTranscriptionSettingsSection: View {
             set: { newValue in
                 settings.speechTranscriptionEnabled = newValue
                 if newValue {
-                    settings.resetSpeechShortcutToDefault()
                     modelManager.refreshModelStateFromDiskAsync()
                 }
             }
@@ -196,7 +195,7 @@ struct SpeechTranscriptionSettingsSection: View {
             }
             .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
             .controlSize(.small)
-            .accessibilityLabel("Download Whisper Large v3 Turbo model")
+            .accessibilityLabel("Download \(modelManager.spec.displayName) model")
         case .downloading, .preparing:
             Button("Cancel") {
                 modelManager.cancelDownload()

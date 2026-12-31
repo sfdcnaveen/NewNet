@@ -33,18 +33,18 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
     private nonisolated static let mediaRemotePlayCommand: UInt32 = 0
     private nonisolated static let mediaRemotePauseCommand: UInt32 = 1
     private nonisolated static let nxKeyTypePlay: Int = 16
+    private nonisolated(unsafe) static let cachedMediaRemoteHandle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+        RTLD_LAZY
+    )
 
     func pauseIfPlaying() async -> InterruptedPlaybackSource {
-        await Task.detached(priority: .userInitiated) {
-            await Self.pauseSystemPlaybackIfNeeded()
-        }.value
+        await Self.pauseSystemPlaybackIfNeeded()
     }
 
     func resumeIfNeeded(_ source: InterruptedPlaybackSource) async {
         guard source != .none else { return }
-        await Task.detached(priority: .userInitiated) {
-            await Self.resumeSystemPlayback(source: source)
-        }.value
+        await Self.resumeSystemPlayback(source: source)
     }
 
     // MARK: - Pause / Resume Execution
@@ -61,18 +61,18 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
             }
         }
 
-        if await isAppleMusicRunning(), pauseAppleMusicIfPlaying() {
+        if await isAppleMusicRunning(), await pauseAppleMusicIfPlaying() {
             logger.notice("Paused Apple Music before dictation")
             return .appleMusic
         }
 
-        if await isSpotifyRunning(), pauseSpotifyIfPlaying() {
+        if await isSpotifyRunning(), await pauseSpotifyIfPlaying() {
             logger.notice("Paused Spotify before dictation")
             return .spotify
         }
 
         if wasNowPlaying {
-            postMediaPlayPauseKey()
+            await postMediaPlayPauseKey()
             logger.notice("Paused active playback via media key before dictation")
             return .mediaKey
         }
@@ -93,23 +93,23 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
                 }
             }
             if await !(queryMediaRemoteIsPlaying()) {
-                postMediaPlayPauseKey()
+                await postMediaPlayPauseKey()
                 logger.notice("Resumed playback via media key fallback after dictation")
             }
         case .appleMusic:
             if await isAppleMusicRunning() {
-                resumeAppleMusicIfPaused()
+                await resumeAppleMusicIfPaused()
                 logger.notice("Resumed Apple Music after dictation")
             }
         case .spotify:
             if await isSpotifyRunning() {
-                resumeSpotifyIfPaused()
+                await resumeSpotifyIfPaused()
                 logger.notice("Resumed Spotify after dictation")
             }
         case .mediaKey:
             let currentlyPlaying = await queryMediaRemoteIsPlaying()
             if !currentlyPlaying {
-                postMediaPlayPauseKey()
+                await postMediaPlayPauseKey()
                 logger.notice("Resumed playback via media key after dictation")
             }
         }
@@ -128,7 +128,7 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
     // MARK: - MediaRemote Helpers
 
     private nonisolated static func mediaRemoteHandle() -> UnsafeMutableRawPointer? {
-        dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+        cachedMediaRemoteHandle
     }
 
     private nonisolated static func queryMediaRemoteIsPlaying() async -> Bool {
@@ -181,7 +181,7 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
 
     // MARK: - Apple Music & Spotify AppleScript Fallbacks
 
-    private nonisolated static func pauseAppleMusicIfPlaying() -> Bool {
+    private nonisolated static func pauseAppleMusicIfPlaying() async -> Bool {
         let script = """
         tell application "Music"
             try
@@ -193,10 +193,10 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
         end tell
         return ""
         """
-        return executeAppleScript(script) == "PAUSED"
+        return await AppleScriptRunner.execute(script) == "PAUSED"
     }
 
-    private nonisolated static func resumeAppleMusicIfPaused() {
+    private nonisolated static func resumeAppleMusicIfPaused() async {
         let script = """
         tell application "Music"
             try
@@ -206,10 +206,10 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
             end try
         end tell
         """
-        _ = executeAppleScript(script)
+        _ = await AppleScriptRunner.execute(script)
     }
 
-    private nonisolated static func pauseSpotifyIfPlaying() -> Bool {
+    private nonisolated static func pauseSpotifyIfPlaying() async -> Bool {
         let script = """
         tell application "Spotify"
             try
@@ -221,10 +221,10 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
         end tell
         return ""
         """
-        return executeAppleScript(script) == "PAUSED"
+        return await AppleScriptRunner.execute(script) == "PAUSED"
     }
 
-    private nonisolated static func resumeSpotifyIfPaused() {
+    private nonisolated static func resumeSpotifyIfPaused() async {
         let script = """
         tell application "Spotify"
             try
@@ -234,22 +234,13 @@ final class SystemMediaPlaybackController: PlaybackInterrupting {
             end try
         end tell
         """
-        _ = executeAppleScript(script)
-    }
-
-    private nonisolated static func executeAppleScript(_ source: String) -> String? {
-        guard let script = NSAppleScript(source: source) else { return nil }
-        var error: NSDictionary?
-        let descriptor = script.executeAndReturnError(&error)
-        if error != nil {
-            return nil
-        }
-        return descriptor.stringValue
+        _ = await AppleScriptRunner.execute(script)
     }
 
     // MARK: - Hardware Media Key Event
 
-    private nonisolated static func postMediaPlayPauseKey() {
+    @MainActor
+    private static func postMediaPlayPauseKey() {
         func post(keyDown: Bool) {
             let flagsValue: UInt = keyDown ? 0xa00 : 0xb00
             let data1 = (nxKeyTypePlay << 16) | Int((keyDown ? 0xa : 0xb) << 8)

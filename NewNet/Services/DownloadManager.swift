@@ -110,20 +110,47 @@ actor SegmentFileStore {
         let parent = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
 
-        if FileManager.default.fileExists(atPath: destination.path(percentEncoded: false)) {
-            try FileManager.default.removeItem(at: destination)
+        let stagingURL = parent.appendingPathComponent(".newnet-merge-\(UUID().uuidString).tmp")
+        let fm = FileManager.default
+        try? fm.removeItem(at: stagingURL)
+        guard fm.createFile(atPath: stagingURL.path(percentEncoded: false), contents: nil) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        FileManager.default.createFile(atPath: destination.path(percentEncoded: false), contents: nil)
-        let destinationHandle = try FileHandle(forWritingTo: destination)
+        let destinationHandle = try FileHandle(forWritingTo: stagingURL)
+        var didComplete = false
+        defer {
+            try? destinationHandle.close()
+            if !didComplete {
+                try? fm.removeItem(at: stagingURL)
+            }
+        }
 
-        defer { try? destinationHandle.close() }
-
+        let chunkSize = 1_048_576
         for segment in item.segments.sorted(by: { $0.index < $1.index }) {
             let segmentURL = segmentURL(downloadID: item.id, segmentIndex: segment.index)
-            let data = try Data(contentsOf: segmentURL)
-            try destinationHandle.write(contentsOf: data)
+            let readHandle = try FileHandle(forReadingFrom: segmentURL)
+            defer { try? readHandle.close() }
+
+            while autoreleasepool(invoking: {
+                let chunk = readHandle.readData(ofLength: chunkSize)
+                if chunk.isEmpty {
+                    return false
+                }
+                destinationHandle.write(chunk)
+                return true
+            }) {}
         }
+
+        try destinationHandle.synchronize()
+        try destinationHandle.close()
+
+        if fm.fileExists(atPath: destination.path(percentEncoded: false)) {
+            _ = try fm.replaceItemAt(destination, withItemAt: stagingURL)
+        } else {
+            try fm.moveItem(at: stagingURL, to: destination)
+        }
+        didComplete = true
     }
 
     func removeArtifacts(for downloadID: UUID) throws {
@@ -165,9 +192,13 @@ final class DownloadManager: ObservableObject {
 
     private var segmentTasks: [UUID: [Int: Task<Void, Never>]] = [:]
     private var preparationTasks: [UUID: Task<Void, Never>] = [:]
+    private var mergeTasks: [UUID: Task<Void, Never>] = [:]
+    private var segmentGenerations: [UUID: UInt64] = [:]
     private var ytDLPTasks: [UUID: YTDLPRunningTask] = [:]
     private var ytDLPPausedIDs: Set<UUID> = []
+    private var ytDLPResumePendingIDs: Set<UUID> = []
     private var saveTask: Task<Void, Never>?
+    private var terminateObserver: NSObjectProtocol?
 
     init(settings: AppSettings, store: DownloadStore? = nil) {
         self.settings = settings
@@ -185,10 +216,26 @@ final class DownloadManager: ObservableObject {
         items = self.store.load().sorted(by: { $0.createdAt > $1.createdAt })
         normalizeRestoredState()
 
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.flushPendingSave()
+            }
+        }
+
         if settings.autoResumeDownloads {
             for item in items where !item.isTerminal {
                 resume(id: item.id)
             }
+        }
+    }
+
+    isolated deinit {
+        if let terminateObserver {
+            NotificationCenter.default.removeObserver(terminateObserver)
         }
     }
 
@@ -413,7 +460,8 @@ final class DownloadManager: ObservableObject {
     }
 
     private var downloadsDirectory: URL {
-        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
     }
 
     private func enqueue(
@@ -527,7 +575,11 @@ final class DownloadManager: ObservableObject {
 
     private func startYTDLPDownload(id: UUID) {
         guard let index = indexOfItem(id: id) else { return }
-        guard ytDLPTasks[id] == nil else { return }
+        if ytDLPTasks[id] != nil {
+            ytDLPPausedIDs.remove(id)
+            ytDLPResumePendingIDs.insert(id)
+            return
+        }
 
         items[index].state = .preparing
         items[index].supportsResuming = true
@@ -626,9 +678,14 @@ final class DownloadManager: ObservableObject {
             scheduleSave()
 
         case .finalFile(let fileURL):
+            guard Self.isContained(fileURL, within: downloadsDirectory) else {
+                logger.error("Ignored yt-dlp file outside downloads directory: \(fileURL.path(percentEncoded: false))")
+                return
+            }
             var targetURL = fileURL
             if items[index].ytDLPConfiguration?.audioFormat == "m4r" && fileURL.pathExtension.lowercased() == "m4a" {
                 let m4rURL = fileURL.deletingPathExtension().appendingPathExtension("m4r")
+                guard Self.isContained(m4rURL, within: downloadsDirectory) else { return }
                 if FileManager.default.fileExists(atPath: m4rURL.path(percentEncoded: false)) {
                     try? FileManager.default.removeItem(at: m4rURL)
                 }
@@ -649,14 +706,7 @@ final class DownloadManager: ObservableObject {
         case .terminated(let exitCode, let message):
             ytDLPTasks[id] = nil
             let wasPaused = ytDLPPausedIDs.remove(id) != nil
-
-            if wasPaused {
-                logger.info("yt-dlp download paused for id: \(id.uuidString)")
-                items[index].state = .paused
-                items[index].errorDescription = nil
-                scheduleSave()
-                return
-            }
+            let shouldResume = ytDLPResumePendingIDs.remove(id) != nil
 
             if exitCode == 0 {
                 logger.info("yt-dlp download completed for id: \(id.uuidString)")
@@ -674,14 +724,28 @@ final class DownloadManager: ObservableObject {
                 items[index].errorDescription = nil
                 scheduleSave()
                 sendCompletionNotification(for: items[index])
-            } else {
-                var errorMessage = "Media engine exited unexpectedly."
-                if let message = message, !message.isEmpty {
-                    errorMessage = message.replacingOccurrences(of: "ERROR: ", with: "")
-                }
-                logger.error("yt-dlp download failed for id: \(id.uuidString). Exit code: \(exitCode). Message: \(errorMessage)")
-                markFailed(id: id, message: errorMessage)
+                return
             }
+
+            if shouldResume {
+                startYTDLPDownload(id: id)
+                return
+            }
+
+            if wasPaused {
+                logger.info("yt-dlp download paused for id: \(id.uuidString)")
+                items[index].state = .paused
+                items[index].errorDescription = nil
+                scheduleSave()
+                return
+            }
+
+            var errorMessage = "Media engine exited unexpectedly."
+            if let message = message, !message.isEmpty {
+                errorMessage = message.replacingOccurrences(of: "ERROR: ", with: "")
+            }
+            logger.error("yt-dlp download failed for id: \(id.uuidString). Exit code: \(exitCode). Message: \(errorMessage)")
+            markFailed(id: id, message: errorMessage)
         }
     }
 
@@ -808,11 +872,14 @@ final class DownloadManager: ObservableObject {
         }
 
         let (bytes, response) = try await session.bytes(for: request)
+        guard let httpResponse = response as? HTTPURLResponse,
+              (200..<300).contains(httpResponse.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
 
         if supportsResuming,
-           let httpResponse = response as? HTTPURLResponse,
-           httpResponse.statusCode == 200,
-           segment.index > 0
+           (segment.index > 0 || rangeStart > 0),
+           httpResponse.statusCode != 206
         {
             throw URLError(.badServerResponse)
         }
@@ -822,38 +889,46 @@ final class DownloadManager: ObservableObject {
         var pendingProgressBytes: Int64 = 0
         var lastPublishTime = ContinuousClock.now
 
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            buffer.append(byte)
+        do {
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                buffer.append(byte)
 
-            if buffer.count >= 64 * 1024 {
+                if buffer.count >= 64 * 1024 {
+                    let speedLimit = await limitProvider()
+                    try await limiter.awaitPermit(for: buffer.count, limitKBps: speedLimit)
+                    try Task.checkCancellation()
+                    try await fileStore.append(buffer, downloadID: downloadID, segmentIndex: segment.index)
+                    pendingProgressBytes += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+
+                    let now = ContinuousClock.now
+                    if now - lastPublishTime >= .milliseconds(100) {
+                        let delta = pendingProgressBytes
+                        pendingProgressBytes = 0
+                        lastPublishTime = now
+                        await onProgress(delta)
+                    }
+                }
+            }
+
+            if !buffer.isEmpty {
                 let speedLimit = await limitProvider()
                 try await limiter.awaitPermit(for: buffer.count, limitKBps: speedLimit)
                 try Task.checkCancellation()
                 try await fileStore.append(buffer, downloadID: downloadID, segmentIndex: segment.index)
                 pendingProgressBytes += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-
-                let now = ContinuousClock.now
-                if now - lastPublishTime >= .milliseconds(100) {
-                    let delta = pendingProgressBytes
-                    pendingProgressBytes = 0
-                    lastPublishTime = now
-                    await onProgress(delta)
-                }
             }
-        }
 
-        if !buffer.isEmpty {
-            let speedLimit = await limitProvider()
-            try await limiter.awaitPermit(for: buffer.count, limitKBps: speedLimit)
-            try Task.checkCancellation()
-            try await fileStore.append(buffer, downloadID: downloadID, segmentIndex: segment.index)
-            pendingProgressBytes += Int64(buffer.count)
-        }
-
-        if pendingProgressBytes > 0 {
-            await onProgress(pendingProgressBytes)
+            if pendingProgressBytes > 0 {
+                await onProgress(pendingProgressBytes)
+                pendingProgressBytes = 0
+            }
+        } catch {
+            if pendingProgressBytes > 0 {
+                await onProgress(pendingProgressBytes)
+            }
+            throw error
         }
     }
 
@@ -903,24 +978,37 @@ final class DownloadManager: ObservableObject {
     }
 
     private func completeNativeDownload(id: UUID) {
-        Task { [weak self] in
+        mergeTasks[id]?.cancel()
+        var createdTask: Task<Void, Never>!
+        createdTask = Task { [weak self] in
             guard let self else { return }
-            guard let itemIndex = self.indexOfItem(id: id) else { return }
+            defer {
+                if self.mergeTasks[id] == createdTask {
+                    self.mergeTasks[id] = nil
+                }
+            }
+            guard let itemIndex = self.indexOfItem(id: id),
+                  self.items[itemIndex].state == .completing else { return }
             let item = self.items[itemIndex]
 
             do {
                 try await self.fileStore.merge(item)
+                try Task.checkCancellation()
                 try await self.fileStore.removeArtifacts(for: id)
 
-                guard let refreshedIndex = self.indexOfItem(id: id) else { return }
+                guard let refreshedIndex = self.indexOfItem(id: id),
+                      self.items[refreshedIndex].state == .completing else { return }
                 self.items[refreshedIndex].state = .completed
                 self.items[refreshedIndex].errorDescription = nil
                 self.scheduleSave()
                 self.sendCompletionNotification(for: self.items[refreshedIndex])
+            } catch is CancellationError {
+                return
             } catch {
                 self.markFailed(id: id, message: error.localizedDescription)
             }
         }
+        mergeTasks[id] = createdTask
     }
 
     private func markFailed(id: UUID, message: String) {
@@ -935,6 +1023,7 @@ final class DownloadManager: ObservableObject {
         cancelNativeTasks(for: id)
 
         ytDLPPausedIDs.remove(id)
+        ytDLPResumePendingIDs.remove(id)
         if let task = ytDLPTasks.removeValue(forKey: id) {
             task.process.terminate()
         }
@@ -944,11 +1033,18 @@ final class DownloadManager: ObservableObject {
         preparationTasks[id]?.cancel()
         preparationTasks[id] = nil
 
+        mergeTasks[id]?.cancel()
+        mergeTasks[id] = nil
+
         segmentTasks[id]?.values.forEach { $0.cancel() }
         segmentTasks[id] = nil
 
-        Task {
-            await fileStore.closeHandles(for: id)
+        segmentGenerations[id, default: 0] &+= 1
+        let expectedGen = segmentGenerations[id, default: 0]
+        Task { [weak self] in
+            guard let self else { return }
+            guard await MainActor.run(body: { self.segmentGenerations[id] == expectedGen }) else { return }
+            await self.fileStore.closeHandles(for: id)
         }
     }
 
@@ -958,16 +1054,16 @@ final class DownloadManager: ObservableObject {
         request.timeoutInterval = 30
 
         do {
-            let (_, response) = try await session.data(for: request)
-            return metadata(from: response, fallbackURL: url)
+            let (_, httpResponse) = try await HTTPClient.data(for: request, session: session)
+            return metadata(from: httpResponse, fallbackURL: url)
         } catch {
             var fallback = URLRequest(url: url)
             fallback.httpMethod = "GET"
             fallback.setValue("bytes=0-0", forHTTPHeaderField: "Range")
             fallback.timeoutInterval = 30
 
-            let (_, response) = try await session.data(for: fallback)
-            return metadata(from: response, fallbackURL: url)
+            let (_, httpResponse) = try await HTTPClient.data(for: fallback, session: session)
+            return metadata(from: httpResponse, fallbackURL: url)
         }
     }
 
@@ -1023,9 +1119,9 @@ final class DownloadManager: ObservableObject {
     }
 
     nonisolated private static func isContained(_ url: URL, within directoryURL: URL) -> Bool {
-        let basePath = directoryURL.standardizedFileURL.path(percentEncoded: false)
+        let basePath = directoryURL.resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false)
         let normalizedPrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
-        let candidatePath = url.standardizedFileURL.path(percentEncoded: false)
+        let candidatePath = url.resolvingSymlinksInPath().standardizedFileURL.path(percentEncoded: false)
         return candidatePath.hasPrefix(normalizedPrefix)
     }
 
@@ -1137,7 +1233,15 @@ final class DownloadManager: ObservableObject {
             await Task.detached(priority: .utility) {
                 try? store.save(snapshot)
             }.value
+            self.saveTask = nil
         }
+    }
+
+    private func flushPendingSave() {
+        guard saveTask != nil else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        try? store.save(items)
     }
 
     private func sendCompletionNotification(for item: DownloadItem) {

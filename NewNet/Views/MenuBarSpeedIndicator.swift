@@ -71,27 +71,73 @@ final class MenuBarSpeedIndicator: NSView {
         drawActiveState(in: bounds)
     }
 
-    private let horizontalInset: CGFloat = 6
-    private let activeLineSpacing: CGFloat = -1
-    private let coffeeIconWidth: CGFloat = 14
-    private let coffeeIconHeight: CGFloat = 11
-    private let coffeeIconSpacing: CGFloat = 4
-    private let speechWaveformWidth: CGFloat = 18
+    private static let horizontalInset: CGFloat = 6
+    private static let activeLineSpacing: CGFloat = -1
+    private static let coffeeIconWidth: CGFloat = 14
+    private static let coffeeIconHeight: CGFloat = 11
+    private static let coffeeIconSpacing: CGFloat = 4
+    private static let speechWaveformWidth: CGFloat = 18
+
+    private static let idleFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    private static let activeFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+    private static let quickFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+
+    private static let rightAlignedParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        style.lineBreakMode = .byClipping
+        return style
+    }()
+
+    private static let idleAttributes: [NSAttributedString.Key: Any] = [
+        .font: idleFont,
+        .foregroundColor: NSColor.labelColor,
+        .paragraphStyle: rightAlignedParagraphStyle
+    ]
+    private static let activeAttributes: [NSAttributedString.Key: Any] = [
+        .font: activeFont,
+        .foregroundColor: NSColor.labelColor,
+        .paragraphStyle: rightAlignedParagraphStyle
+    ]
+    private static let quickAttributes: [NSAttributedString.Key: Any] = [
+        .font: quickFont,
+        .foregroundColor: NSColor.labelColor,
+        .paragraphStyle: rightAlignedParagraphStyle
+    ]
+
+    private static let transcribingSymbolImage: NSImage? = configuredSymbol(
+        named: "waveform",
+        accessibilityDescription: "Transcribing",
+        pointSize: 12,
+        color: .labelColor
+    )
+    private static let failedSymbolImage: NSImage? = configuredSymbol(
+        named: "exclamationmark.triangle",
+        accessibilityDescription: "Speech transcription failed",
+        pointSize: 12,
+        color: .labelColor
+    )
+    private static let coffeeSymbolImage: NSImage? = configuredSymbol(
+        named: "cup.and.saucer.fill",
+        accessibilityDescription: "Keep Awake Active",
+        pointSize: 10,
+        color: .systemOrange
+    )
+
+    private static func configuredSymbol(
+        named name: String,
+        accessibilityDescription: String,
+        pointSize: CGFloat,
+        color: NSColor
+    ) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        return NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
+            .withSymbolConfiguration(config)
+    }
 
     private var extraCoffeeWidth: CGFloat {
-        isKeepAwakeActive ? (coffeeIconWidth + coffeeIconSpacing) : 0
-    }
-
-    private var idleFont: NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-    }
-
-    private var activeFont: NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
-    }
-
-    private var quickFont: NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        isKeepAwakeActive ? (Self.coffeeIconWidth + Self.coffeeIconSpacing) : 0
     }
 
     private var uploadText: String {
@@ -105,24 +151,24 @@ final class MenuBarSpeedIndicator: NSView {
     private var contentWidth: CGFloat {
         let baseWidth: CGFloat
         if speechState != .inactive {
-            baseWidth = speechWaveformWidth
+            baseWidth = Self.speechWaveformWidth
         } else if let quickText {
-            baseWidth = measuredWidth(for: quickText, font: quickFont)
+            baseWidth = measuredWidth(for: quickText, font: Self.quickFont)
         } else if snapshot.downloadBytesPerSecond <= 0, snapshot.uploadBytesPerSecond <= 0 {
-            baseWidth = measuredWidth(for: "0", font: idleFont)
+            baseWidth = measuredWidth(for: "0", font: Self.idleFont)
         } else {
             baseWidth = max(
-                measuredWidth(for: uploadText, font: activeFont),
-                measuredWidth(for: downloadText, font: activeFont)
+                measuredWidth(for: uploadText, font: Self.activeFont),
+                measuredWidth(for: downloadText, font: Self.activeFont)
             )
         }
 
-        return baseWidth + (horizontalInset * 2) + extraCoffeeWidth
+        return baseWidth + (Self.horizontalInset * 2) + extraCoffeeWidth
     }
 
     private func drawSpeechState(in rect: NSRect) {
-        let rightEdge = rect.maxX - horizontalInset - extraCoffeeWidth
-        let originX = rightEdge - speechWaveformWidth
+        let rightEdge = rect.maxX - Self.horizontalInset - extraCoffeeWidth
+        let originX = rightEdge - Self.speechWaveformWidth
 
         switch speechState {
         case .inactive:
@@ -163,40 +209,18 @@ final class MenuBarSpeedIndicator: NSView {
                 NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
             }
         case .transcribing:
-            drawMonochromeSymbol(
-                named: "waveform",
-                accessibilityDescription: "Transcribing",
-                rightEdge: rightEdge,
-                in: rect
-            )
+            drawCachedSymbol(Self.transcribingSymbolImage, rightEdge: rightEdge, in: rect)
         case .failed:
-            drawMonochromeSymbol(
-                named: "exclamationmark.triangle",
-                accessibilityDescription: "Speech transcription failed",
-                rightEdge: rightEdge,
-                in: rect
-            )
+            drawCachedSymbol(Self.failedSymbolImage, rightEdge: rightEdge, in: rect)
         }
 
         drawCoffeeIcon(in: rect)
     }
 
-    private func drawMonochromeSymbol(
-        named symbolName: String,
-        accessibilityDescription: String,
-        rightEdge: CGFloat,
-        in rect: NSRect
-    ) {
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor.labelColor]))
-        guard let image = NSImage(
-            systemSymbolName: symbolName,
-            accessibilityDescription: accessibilityDescription
-        )?.withSymbolConfiguration(config) else {
-            return
-        }
+    private func drawCachedSymbol(_ image: NSImage?, rightEdge: CGFloat, in rect: NSRect) {
+        guard let image else { return }
 
-        let symbolWidth = min(speechWaveformWidth, image.size.width)
+        let symbolWidth = min(Self.speechWaveformWidth, image.size.width)
         let symbolHeight = min(14, image.size.height)
         let iconRect = NSRect(
             x: rightEdge - symbolWidth,
@@ -215,10 +239,10 @@ final class MenuBarSpeedIndicator: NSView {
     }
 
     private func drawQuickText(_ text: String, in rect: NSRect) {
-        let attributed = NSAttributedString(string: text, attributes: textAttributes(for: quickFont))
+        let attributed = NSAttributedString(string: text, attributes: Self.quickAttributes)
         let size = attributed.size()
         let drawRect = NSRect(
-            x: rect.maxX - horizontalInset - extraCoffeeWidth - size.width,
+            x: rect.maxX - Self.horizontalInset - extraCoffeeWidth - size.width,
             y: floor((rect.height - size.height) / 2),
             width: size.width,
             height: size.height
@@ -228,10 +252,10 @@ final class MenuBarSpeedIndicator: NSView {
     }
 
     private func drawIdleState(in rect: NSRect) {
-        let text = NSAttributedString(string: "0", attributes: textAttributes(for: idleFont))
+        let text = NSAttributedString(string: "0", attributes: Self.idleAttributes)
         let size = text.size()
         let drawRect = NSRect(
-            x: rect.maxX - horizontalInset - extraCoffeeWidth - size.width,
+            x: rect.maxX - Self.horizontalInset - extraCoffeeWidth - size.width,
             y: floor((rect.height - size.height) / 2),
             width: size.width,
             height: size.height
@@ -242,24 +266,24 @@ final class MenuBarSpeedIndicator: NSView {
     }
 
     private func drawActiveState(in rect: NSRect) {
-        let topText = NSAttributedString(string: uploadText, attributes: textAttributes(for: activeFont))
-        let bottomText = NSAttributedString(string: downloadText, attributes: textAttributes(for: activeFont))
+        let topText = NSAttributedString(string: uploadText, attributes: Self.activeAttributes)
+        let bottomText = NSAttributedString(string: downloadText, attributes: Self.activeAttributes)
 
         let topSize = topText.size()
         let bottomSize = bottomText.size()
-        let totalHeight = topSize.height + bottomSize.height + activeLineSpacing
+        let totalHeight = topSize.height + bottomSize.height + Self.activeLineSpacing
         let startY = floor((rect.height - totalHeight) / 2)
 
         let topRect = NSRect(
-            x: rect.maxX - horizontalInset - extraCoffeeWidth - topSize.width,
+            x: rect.maxX - Self.horizontalInset - extraCoffeeWidth - topSize.width,
             y: startY,
             width: topSize.width,
             height: topSize.height
         )
 
         let bottomRect = NSRect(
-            x: rect.maxX - horizontalInset - extraCoffeeWidth - bottomSize.width,
-            y: startY + topSize.height + activeLineSpacing,
+            x: rect.maxX - Self.horizontalInset - extraCoffeeWidth - bottomSize.width,
+            y: startY + topSize.height + Self.activeLineSpacing,
             width: bottomSize.width,
             height: bottomSize.height
         )
@@ -270,24 +294,13 @@ final class MenuBarSpeedIndicator: NSView {
     }
 
     private func drawCoffeeIcon(in rect: NSRect) {
-        guard isKeepAwakeActive else { return }
-
-        // Use systemOrange for a vibrant, native Apple accent
-        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [NSColor.systemOrange]))
-
-        guard let image = NSImage(
-            systemSymbolName: "cup.and.saucer.fill",
-            accessibilityDescription: "Keep Awake Active"
-        )?.withSymbolConfiguration(config) else {
-            return
-        }
+        guard isKeepAwakeActive, let image = Self.coffeeSymbolImage else { return }
 
         let iconRect = NSRect(
-            x: rect.maxX - horizontalInset - coffeeIconWidth,
-            y: floor((rect.height - coffeeIconHeight) / 2),
-            width: coffeeIconWidth,
-            height: coffeeIconHeight
+            x: rect.maxX - Self.horizontalInset - Self.coffeeIconWidth,
+            y: floor((rect.height - Self.coffeeIconHeight) / 2),
+            width: Self.coffeeIconWidth,
+            height: Self.coffeeIconHeight
         )
 
         // respectFlipped: true ensures the image draws right-side-up in a flipped NSView
@@ -299,18 +312,6 @@ final class MenuBarSpeedIndicator: NSView {
             respectFlipped: true,
             hints: nil
         )
-    }
-
-    private func textAttributes(for font: NSFont) -> [NSAttributedString.Key: Any] {
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .right
-        paragraphStyle.lineBreakMode = .byClipping
-
-        return [
-            .font: font,
-            .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: paragraphStyle
-        ]
     }
 
     private func measuredWidth(for text: String, font: NSFont) -> CGFloat {

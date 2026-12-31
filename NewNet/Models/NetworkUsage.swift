@@ -17,7 +17,7 @@ struct NetworkSpeedSnapshot: Equatable {
     )
 }
 
-struct NetworkUsage: Equatable {
+struct NetworkUsage: Equatable, Sendable {
     var receivedBytes: UInt64
     var sentBytes: UInt64
 
@@ -25,7 +25,7 @@ struct NetworkUsage: Equatable {
         receivedBytes &+ sentBytes
     }
 
-    static let zero = NetworkUsage(receivedBytes: 0, sentBytes: 0)
+    nonisolated static let zero = NetworkUsage(receivedBytes: 0, sentBytes: 0)
 }
 
 struct NetworkInterfaceInfo: Identifiable, Equatable {

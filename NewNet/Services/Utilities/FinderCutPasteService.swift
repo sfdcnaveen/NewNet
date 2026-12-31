@@ -23,11 +23,9 @@ final class FinderCutPasteService: ObservableObject {
     @Published private(set) var markedURLs: [URL] = []
     @Published private(set) var hasPermissionError: Bool = false
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let tapController = CGEventTapController()
     private var markedPasteboardChangeCount: Int = 0
     private var cutGeneration: UInt64 = 0
-    private let appleScriptQueue = DispatchQueue(label: "com.newnet.finder-applescript", qos: .userInitiated)
     private var cancellables: Set<AnyCancellable> = []
 
     // Virtual key codes for ANSI
@@ -41,12 +39,13 @@ final class FinderCutPasteService: ObservableObject {
         let stored = UserDefaults.standard.bool(forKey: "settings.finderCutPasteEnabled")
         if stored {
             self.isEnabled = true
+            start()
         }
 
         PermissionsManager.shared.$isAccessibilityGranted
             .receive(on: DispatchQueue.main)
             .sink { [weak self] granted in
-                guard let self = self else { return }
+                guard let self else { return }
                 if granted {
                     if self.hasPermissionError {
                         self.hasPermissionError = false
@@ -54,13 +53,18 @@ final class FinderCutPasteService: ObservableObject {
                     if self.isEnabled && !self.isRunning {
                         self.start()
                     }
+                } else if self.isRunning {
+                    self.stop()
+                    if self.isEnabled {
+                        self.hasPermissionError = true
+                    }
                 }
             }
             .store(in: &cancellables)
     }
 
     isolated deinit {
-        stop()
+        tapController.stop()
     }
 
     func toggle() {
@@ -80,48 +84,30 @@ final class FinderCutPasteService: ObservableObject {
         }
         hasPermissionError = false
 
-        let eventMask = (1 << CGEventType.keyDown.rawValue)
-        let observer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        let eventMask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let started = tapController.start(
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(eventMask),
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<FinderCutPasteService>.fromOpaque(refcon).takeUnretainedValue()
-                return service.handleEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: observer
-        ) else {
+            eventsOfInterest: eventMask
+        ) { [weak self] proxy, type, event in
+            guard let self else { return Unmanaged.passUnretained(event) }
+            return self.handleEvent(proxy: proxy, type: type, event: event)
+        }
+
+        guard started else {
             hasPermissionError = true
             finderLogger.error("Failed to create CGEvent tap for Finder Cut & Paste")
             return
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-
-        self.eventTap = tap
-        self.runLoopSource = source
         self.isRunning = true
-        CGEvent.tapEnable(tap: tap, enable: true)
-
         finderLogger.info("Finder Cut & Paste event tap installed")
     }
 
     func stop() {
         guard isRunning else { return }
 
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            self.runLoopSource = nil
-        }
-        self.eventTap = nil
+        tapController.stop()
         self.isRunning = false
         self.markedURLs.removeAll()
 
@@ -131,13 +117,7 @@ final class FinderCutPasteService: ObservableObject {
     // MARK: - Event Tap Callback
 
     private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
+        _ = proxy
         guard type == .keyDown else {
             return Unmanaged.passUnretained(event)
         }
@@ -192,12 +172,14 @@ final class FinderCutPasteService: ObservableObject {
         let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
         var focusedElementRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedElementRef) == .success,
-              let focusedElement = focusedElementRef else {
+              let focusedElement = focusedElementRef,
+              CFGetTypeID(focusedElement) == AXUIElementGetTypeID() else {
             return false
         }
 
+        let focusedAX = unsafeBitCast(focusedElement, to: AXUIElement.self)
         var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(focusedElement as! AXUIElement, kAXRoleAttribute as CFString, &roleRef) == .success,
+        if AXUIElementCopyAttributeValue(focusedAX, kAXRoleAttribute as CFString, &roleRef) == .success,
            let role = roleRef as? String {
             if role == kAXTextFieldRole as String || role == kAXTextAreaRole as String {
                 return true
@@ -209,23 +191,22 @@ final class FinderCutPasteService: ObservableObject {
     // MARK: - Cut Operation
 
     private func handleCut(event: CGEvent) -> Unmanaged<CGEvent>? {
+        _ = event
         cutGeneration &+= 1
         let generation = cutGeneration
 
-        appleScriptQueue.async { [weak self] in
-            let urls = Self.fetchFinderSelection()
+        Task { [weak self] in
+            let urls = await Self.fetchFinderSelection()
             guard !urls.isEmpty else { return }
 
-            Task { @MainActor [weak self] in
-                guard let self, self.isRunning, self.cutGeneration == generation else { return }
-                self.markedURLs = urls
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.writeObjects(urls.map { $0 as NSURL })
-                self.markedPasteboardChangeCount = pb.changeCount
-                NSSound(named: "Pop")?.play()
-                finderLogger.info("Marked \(urls.count) files for cut")
-            }
+            guard let self, self.isRunning, self.cutGeneration == generation else { return }
+            self.markedURLs = urls
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(urls.map { $0 as NSURL })
+            self.markedPasteboardChangeCount = pb.changeCount
+            NSSound(named: "Pop")?.play()
+            finderLogger.info("Marked \(urls.count) files for cut")
         }
 
         // Swallow the key event so Finder does not beep
@@ -248,16 +229,16 @@ final class FinderCutPasteService: ObservableObject {
         markedURLs.removeAll()
         cutGeneration &+= 1
 
-        appleScriptQueue.async {
-            guard let targetFolder = Self.fetchFinderInsertionLocation() else {
+        Task {
+            guard let targetFolder = await Self.fetchFinderInsertionLocation() else {
                 finderLogger.warning("Could not determine Finder insertion location for paste")
                 return
             }
 
-            Self.moveFiles(urlsToMove, to: targetFolder)
-            Task { @MainActor in
-                NSSound(named: "Blow")?.play()
-            }
+            await Task.detached(priority: .userInitiated) {
+                Self.moveFiles(urlsToMove, to: targetFolder)
+            }.value
+            NSSound(named: "Blow")?.play()
         }
 
         // Swallow the event so Finder does not execute standard paste
@@ -266,7 +247,7 @@ final class FinderCutPasteService: ObservableObject {
 
     // MARK: - AppleScript Finder Integration
 
-    nonisolated private static func fetchFinderSelection() -> [URL] {
+    nonisolated private static func fetchFinderSelection() async -> [URL] {
         let script = """
         tell application "Finder"
             set out to ""
@@ -276,12 +257,12 @@ final class FinderCutPasteService: ObservableObject {
             return out
         end tell
         """
-        guard let result = runAppleScript(script) else { return [] }
+        guard let result = await AppleScriptRunner.execute(script) else { return [] }
         return result.split(whereSeparator: \.isNewline)
             .map { URL(fileURLWithPath: String($0)) }
     }
 
-    nonisolated private static func fetchFinderInsertionLocation() -> URL? {
+    nonisolated private static func fetchFinderInsertionLocation() async -> URL? {
         let script = """
         tell application "Finder"
             try
@@ -291,7 +272,7 @@ final class FinderCutPasteService: ObservableObject {
             end try
         end tell
         """
-        guard let result = runAppleScript(script)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let result = await AppleScriptRunner.execute(script)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !result.isEmpty else {
             return nil
         }
@@ -306,8 +287,10 @@ final class FinderCutPasteService: ObservableObject {
             let destination = targetFolder.appendingPathComponent(source.lastPathComponent)
             do {
                 if fm.fileExists(atPath: destination.path) {
-                    // Unique name if file already exists in target
-                    let uniqueDest = generateUniqueURL(for: destination)
+                    guard let uniqueDest = generateUniqueURL(for: destination) else {
+                        finderLogger.error("Could not find unique destination name for \(source.lastPathComponent)")
+                        continue
+                    }
                     try fm.moveItem(at: source, to: uniqueDest)
                 } else {
                     try fm.moveItem(at: source, to: destination)
@@ -320,31 +303,19 @@ final class FinderCutPasteService: ObservableObject {
         finderLogger.info("Successfully moved \(movedCount) of \(urls.count) files to \(targetFolder.path)")
     }
 
-    nonisolated private static func generateUniqueURL(for url: URL) -> URL {
+    nonisolated private static func generateUniqueURL(for url: URL) -> URL? {
         let fm = FileManager.default
         let ext = url.pathExtension
         let base = url.deletingPathExtension().lastPathComponent
         let dir = url.deletingLastPathComponent()
 
-        var counter = 2
-        while true {
+        for counter in 2...10_000 {
             let newName = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
             let candidate = dir.appendingPathComponent(newName)
             if !fm.fileExists(atPath: candidate.path) {
                 return candidate
             }
-            counter += 1
         }
-    }
-
-    nonisolated private static func runAppleScript(_ source: String) -> String? {
-        var error: NSDictionary?
-        guard let scriptObject = NSAppleScript(source: source) else { return nil }
-        let output = scriptObject.executeAndReturnError(&error)
-        if let error = error {
-            finderLogger.error("AppleScript error: \(error)")
-            return nil
-        }
-        return output.stringValue
+        return nil
     }
 }

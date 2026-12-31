@@ -108,9 +108,13 @@ final class SpeedTestService: ObservableObject {
         self.configuration = configuration
         self.protocolClasses = protocolClasses
         if let data = defaults.data(forKey: historyKey),
-           let saved = try? JSONDecoder().decode([SpeedTestResult].self, from: data) {
+           let saved = try? HTTPClient.sharedDecoder.decode([SpeedTestResult].self, from: data) {
             history = saved
         }
+    }
+
+    isolated deinit {
+        task?.cancel()
     }
 
     var isRunning: Bool {
@@ -534,6 +538,7 @@ final class SpeedTestService: ObservableObject {
     }
 
     nonisolated private static func median(ofSorted values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
         let mid = values.count / 2
         if values.count.isMultiple(of: 2) {
             return (values[mid - 1] + values[mid]) / 2.0
@@ -571,6 +576,7 @@ private final class DownloadPhaseRunner: NSObject, URLSessionDataDelegate, @unch
     private var session: URLSession?
     private var activeTasks: [Int: URLSessionDataTask] = [:]
     private var validatedTaskIDs: Set<Int> = []
+    private var rejectedTaskIDs: Set<Int> = []
     private var nextTaskID = 0
     private var totalBytes: Int64 = 0
     private var validatedResponseCount = 0
@@ -732,6 +738,7 @@ private final class DownloadPhaseRunner: NSObject, URLSessionDataDelegate, @unch
 
         guard SpeedTestService.isValidHTTPResponse(response, rejectHTML: true) else {
             lock.lock()
+            rejectedTaskIDs.insert(id)
             failedTaskCount += 1
             lock.unlock()
             completionHandler(.cancel)
@@ -771,7 +778,8 @@ private final class DownloadPhaseRunner: NSObject, URLSessionDataDelegate, @unch
         lock.lock()
         activeTasks.removeValue(forKey: id)
         let wasValidated = validatedTaskIDs.remove(id) != nil
-        if error != nil && !isStopped && !wasValidated {
+        let wasRejected = rejectedTaskIDs.remove(id) != nil
+        if error != nil && !isStopped && !wasValidated && !wasRejected {
             failedTaskCount += 1
         }
         let shouldRespawn = !isStopped && (wasValidated || failedTaskCount < max(configuration.streamCount * 4, 8))
@@ -793,6 +801,7 @@ private final class UploadPhaseRunner: NSObject, URLSessionDataDelegate, @unchec
 
     private var session: URLSession?
     private var activeTasks: [Int: URLSessionUploadTask] = [:]
+    private var rejectedTaskIDs: Set<Int> = []
     private var taskStartTimes: [Int: ContinuousClock.Instant] = [:]
     private var taskChunkSizes: [Int: Int] = [:]
     private var nextTaskID = 0
@@ -983,6 +992,7 @@ private final class UploadPhaseRunner: NSObject, URLSessionDataDelegate, @unchec
 
         guard SpeedTestService.isValidHTTPResponse(response, rejectHTML: false) else {
             lock.lock()
+            rejectedTaskIDs.insert(id)
             failedTaskCount += 1
             lock.unlock()
             completionHandler(.cancel)
@@ -1018,9 +1028,10 @@ private final class UploadPhaseRunner: NSObject, URLSessionDataDelegate, @unchec
         guard let desc = task.taskDescription, let id = Int(desc) else { return }
         lock.lock()
         activeTasks.removeValue(forKey: id)
+        let wasRejected = rejectedTaskIDs.remove(id) != nil
         taskStartTimes.removeValue(forKey: id)
         taskChunkSizes.removeValue(forKey: id)
-        if error != nil && !isStopped {
+        if error != nil && !isStopped && !wasRejected {
             failedTaskCount += 1
         }
         let shouldRespawn = !isStopped && failedTaskCount < max(configuration.streamCount * 4, 8)

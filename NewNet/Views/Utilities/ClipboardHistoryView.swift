@@ -1,11 +1,14 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 struct ClipboardHistoryView: View {
     @ObservedObject var clipboardService: ClipboardHistoryService
     @State private var copiedItemID: UUID? = nil
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -66,7 +69,7 @@ struct ClipboardHistoryView: View {
 
                 if !clipboardService.items.isEmpty {
                     Button {
-                        withAnimation(DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                             clipboardService.clearHistory()
                         }
                     } label: {
@@ -83,7 +86,7 @@ struct ClipboardHistoryView: View {
                 ForEach(ClipboardItemKind.allCases, id: \.self) { kind in
                     let isSelected = clipboardService.selectedFilter == kind
                     Button {
-                        withAnimation(DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                             clipboardService.selectedFilter = kind
                         }
                     } label: {
@@ -144,7 +147,7 @@ struct ClipboardHistoryView: View {
                     .foregroundStyle(.primary)
 
                 HStack(spacing: 6) {
-                    Text(timeAgo(from: item.createdAt))
+                    Text(TimeFormatting.relativeTimeString(from: item.createdAt))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
 
@@ -174,7 +177,7 @@ struct ClipboardHistoryView: View {
             HStack(spacing: 4) {
                 // Pin button
                 Button {
-                    withAnimation(DesignTokens.Animation.hover) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.hover) {
                         clipboardService.togglePin(item)
                     }
                 } label: {
@@ -190,12 +193,17 @@ struct ClipboardHistoryView: View {
                 // Copy button
                 Button {
                     clipboardService.copyToPasteboard(item)
-                    withAnimation(DesignTokens.Animation.hover) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.hover) {
                         copiedItemID = item.id
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    copyFeedbackTask?.cancel()
+                    copyFeedbackTask = Task {
+                        try? await Task.sleep(for: .seconds(1.2))
+                        guard !Task.isCancelled else { return }
                         if copiedItemID == item.id {
-                            withAnimation { copiedItemID = nil }
+                            withAnimation(reduceMotion ? nil : DesignTokens.Animation.hover) {
+                                copiedItemID = nil
+                            }
                         }
                     }
                 } label: {
@@ -210,7 +218,7 @@ struct ClipboardHistoryView: View {
 
                 // Delete button
                 Button(role: .destructive) {
-                    withAnimation(DesignTokens.Animation.transition) {
+                    withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                         clipboardService.deleteItem(item)
                     }
                 } label: {
@@ -227,6 +235,10 @@ struct ClipboardHistoryView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .liquidGlassCard()
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
     }
 
     // MARK: - Empty State
@@ -263,17 +275,6 @@ struct ClipboardHistoryView: View {
         case .files: return .orange
         }
     }
-
-    private func timeAgo(from date: Date) -> String {
-        let seconds = Int(Date().timeIntervalSince(date))
-        if seconds < 60 { return "Just now" }
-        let minutes = seconds / 60
-        if minutes < 60 { return "\(minutes)m ago" }
-        let hours = minutes / 60
-        if hours < 24 { return "\(hours)h ago" }
-        let days = hours / 24
-        return "\(days)d ago"
-    }
 }
 
 private struct ClipboardThumbnailView: View {
@@ -285,33 +286,59 @@ private struct ClipboardThumbnailView: View {
 
     let itemID: UUID
     let data: Data
-
-    private var cachedImage: NSImage? {
-        let key = itemID as NSUUID
-        if let existing = Self.cache.object(forKey: key) {
-            return existing
-        }
-        guard let decoded = NSImage(data: data) else { return nil }
-        Self.cache.setObject(decoded, forKey: key)
-        return decoded
-    }
+    @State private var decodedImage: NSImage?
 
     var body: some View {
-        if let nsImg = cachedImage {
-            Image(nsImage: nsImg)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 38, height: 38)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.green.opacity(0.15))
-                    .frame(width: 32, height: 32)
-                Image(systemName: "photo")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.green)
+        let displayed = decodedImage ?? Self.cache.object(forKey: itemID as NSUUID)
+        Group {
+            if let nsImg = displayed {
+                Image(nsImage: nsImg)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 38, height: 38)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.green.opacity(0.15))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: "photo")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.green)
+                }
             }
         }
+        .task(id: itemID) {
+            if let existing = Self.cache.object(forKey: itemID as NSUUID) {
+                decodedImage = existing
+                return
+            }
+            let imageData = data
+            let cgImage = await Task.detached(priority: .utility) {
+                Self.decodeThumbnailCGImage(from: imageData)
+            }.value
+            guard !Task.isCancelled else { return }
+            let image: NSImage?
+            if let cgImage {
+                image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            } else {
+                image = NSImage(data: imageData)
+            }
+            if let image {
+                Self.cache.setObject(image, forKey: itemID as NSUUID)
+            }
+            decodedImage = image
+        }
+    }
+
+    nonisolated private static func decodeThumbnailCGImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 76
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

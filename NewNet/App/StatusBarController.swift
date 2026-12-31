@@ -56,6 +56,7 @@ final class StatusBarController: NSObject {
         NotificationCenter.default.removeObserver(self)
         panel.orderOut(nil)
         panel.close()
+        NSStatusBar.system.removeStatusItem(statusItem)
     }
 
     private func configureStatusItem() {
@@ -111,16 +112,14 @@ final class StatusBarController: NSObject {
     }
 
     private func updatePopoverAppearance() {
-        let appearanceName: NSAppearance.Name
         switch settings.appTheme {
         case .light:
-            appearanceName = .aqua
+            panel.appearance = NSAppearance(named: .aqua)
         case .dark:
-            appearanceName = .darkAqua
+            panel.appearance = NSAppearance(named: .darkAqua)
         case .system:
-            appearanceName = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) ?? .aqua
+            panel.appearance = nil
         }
-        panel.appearance = NSAppearance(named: appearanceName)
     }
 
     private func bindSnapshot(_ menuBarViewModel: MenuBarViewModel) {
@@ -164,17 +163,16 @@ final class StatusBarController: NSObject {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest3(
+        Publishers.CombineLatest(
             utilitiesCoordinator.speechTranscription.$phase,
-            utilitiesCoordinator.speechTranscription.audioLevelPublisher,
             utilitiesCoordinator.speechTranscription.modelManager.$runtimeLoadState
         )
         .receive(on: DispatchQueue.main)
-        .sink { [weak self] phase, level, loadState in
+        .sink { [weak self] phase, loadState in
             guard let self else { return }
             let resolved = Self.resolveMenuBarSpeechPresentation(
                 phase: phase,
-                audioLevel: level,
+                audioLevel: self.utilitiesCoordinator.speechTranscription.audioLevel,
                 loadState: loadState
             )
             self.indicatorView.speechState = resolved.state
@@ -183,6 +181,16 @@ final class StatusBarController: NSObject {
             self.updateStatusButtonAccessibility()
         }
         .store(in: &cancellables)
+
+        utilitiesCoordinator.speechTranscription.audioLevelPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] level in
+                guard let self,
+                      self.utilitiesCoordinator.speechTranscription.phase.isRecording else { return }
+                self.indicatorView.speechState = .recording(audioLevel: level)
+                self.updateIndicatorLayout()
+            }
+            .store(in: &cancellables)
     }
 
     static func resolveMenuBarSpeechPresentation(
@@ -195,7 +203,7 @@ final class StatusBarController: NSObject {
             return (.recording(audioLevel: audioLevel), "Listening…")
         case .transcribing:
             if loadState.isLoading {
-                return (.loadingModel, "Loading Whisper Large v3 Turbo…")
+                return (.loadingModel, "Loading speech model…")
             }
             return (.transcribing, "Transcribing…")
         case .error(let message):
@@ -203,7 +211,7 @@ final class StatusBarController: NSObject {
         case .idle, .completed:
             switch loadState {
             case .loading:
-                return (.loadingModel, "Loading Whisper Large v3 Turbo…")
+                return (.loadingModel, "Loading speech model…")
             case .failed(let message):
                 return (.failed, "Model load failed: \(message)")
             case .unloaded, .loaded:
@@ -265,7 +273,7 @@ final class StatusBarController: NSObject {
     private func observeDismissalEvents() {
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(closePopoverForExternalInteraction),
+            selector: #selector(handleAppDidResignActive(_:)),
             name: NSApplication.didResignActiveNotification,
             object: nil
         )
@@ -277,6 +285,12 @@ final class StatusBarController: NSObject {
                 self?.closePopoverForExternalInteraction(fromMouseEvent: true)
             }
         }
+    }
+
+    @objc
+    private func handleAppDidResignActive(_ notification: Notification) {
+        _ = notification
+        closePopoverForExternalInteraction(fromMouseEvent: false)
     }
 
     private static func popoverSize(for scale: Double) -> NSSize {
@@ -518,7 +532,7 @@ private struct MenuBarPanelHost: View {
                 VStack(spacing: 0) {
                     HStack(alignment: .center) {
                         Button {
-                            withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition) {
+                            withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                                 showingSettings = false
                             }
                         } label: {
@@ -569,7 +583,7 @@ private struct MenuBarPanelHost: View {
                     utilitiesCoordinator: utilitiesCoordinator,
                     selectedTab: $selectedTab,
                     onSettingsTapped: {
-                        withAnimation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition) {
+                        withAnimation(reduceMotion ? nil : DesignTokens.Animation.transition) {
                             showingSettings = true
                         }
                     }
@@ -583,6 +597,6 @@ private struct MenuBarPanelHost: View {
         )
         .background(Color.clear)
         .preferredColorScheme(settings.appTheme.colorScheme)
-        .animation(reduceMotion ? .easeInOut(duration: 0.12) : DesignTokens.Animation.transition, value: showingSettings)
+        .animation(reduceMotion ? nil : DesignTokens.Animation.transition, value: showingSettings)
     }
 }

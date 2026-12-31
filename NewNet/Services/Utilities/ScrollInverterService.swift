@@ -10,6 +10,7 @@ final class ScrollInverterService: ObservableObject {
 
     @Published var isEnabled: Bool = false {
         didSet {
+            UserDefaults.standard.set(isEnabled, forKey: "settings.scrollInversionEnabled")
             if isEnabled {
                 start()
             } else {
@@ -17,13 +18,20 @@ final class ScrollInverterService: ObservableObject {
             }
         }
     }
-    @Published var invertVertical: Bool = true
-    @Published var invertHorizontal: Bool = true
+    @Published var invertVertical: Bool = true {
+        didSet {
+            UserDefaults.standard.set(invertVertical, forKey: "settings.scrollInvertVertical")
+        }
+    }
+    @Published var invertHorizontal: Bool = true {
+        didSet {
+            UserDefaults.standard.set(invertHorizontal, forKey: "settings.scrollInvertHorizontal")
+        }
+    }
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var hasPermissionError: Bool = false
 
-    private var eventTap: CFMachPort?
-    private var runLoopSource: CFRunLoopSource?
+    private let tapController = CGEventTapController()
     private var cancellables: Set<AnyCancellable> = []
 
     init() {
@@ -32,12 +40,13 @@ final class ScrollInverterService: ObservableObject {
         self.invertHorizontal = UserDefaults.standard.object(forKey: "settings.scrollInvertHorizontal") as? Bool ?? true
         if storedEnabled {
             self.isEnabled = true
+            start()
         }
 
         PermissionsManager.shared.$isAccessibilityGranted
             .receive(on: DispatchQueue.main)
             .sink { [weak self] granted in
-                guard let self = self else { return }
+                guard let self else { return }
                 if granted {
                     if self.hasPermissionError {
                         self.hasPermissionError = false
@@ -45,20 +54,22 @@ final class ScrollInverterService: ObservableObject {
                     if self.isEnabled && !self.isRunning {
                         self.start()
                     }
+                } else if self.isRunning {
+                    self.stop()
+                    if self.isEnabled {
+                        self.hasPermissionError = true
+                    }
                 }
             }
             .store(in: &cancellables)
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            stop()
-        }
+    isolated deinit {
+        tapController.stop()
     }
 
     func toggle() {
         isEnabled.toggle()
-        UserDefaults.standard.set(isEnabled, forKey: "settings.scrollInversionEnabled")
     }
 
     // MARK: - Lifecycle
@@ -73,64 +84,37 @@ final class ScrollInverterService: ObservableObject {
         }
         hasPermissionError = false
 
-        let eventMask = (1 << CGEventType.scrollWheel.rawValue)
-
-        let observer = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
-
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
+        let eventMask = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
+        let started = tapController.start(
             place: .tailAppendEventTap,
             options: .defaultTap,
-            eventsOfInterest: CGEventMask(eventMask),
-            callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-                guard let refcon = refcon else { return Unmanaged.passUnretained(event) }
-                let service = Unmanaged<ScrollInverterService>.fromOpaque(refcon).takeUnretainedValue()
-                return service.handleEvent(proxy: proxy, type: type, event: event)
-            },
-            userInfo: observer
-        ) else {
+            eventsOfInterest: eventMask
+        ) { [weak self] proxy, type, event in
+            guard let self else { return Unmanaged.passUnretained(event) }
+            return self.handleEvent(proxy: proxy, type: type, event: event)
+        }
+
+        guard started else {
             hasPermissionError = true
             Self.logger.error("Failed to create CGEvent tap for scroll wheel")
             return
         }
 
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-
-        self.eventTap = tap
-        self.runLoopSource = source
-        self.isRunning = true
-        CGEvent.tapEnable(tap: tap, enable: true)
-
+        isRunning = true
         Self.logger.info("Scroll Inverter event tap successfully installed")
     }
 
     func stop() {
         guard isRunning else { return }
-
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            self.runLoopSource = nil
-        }
-        self.eventTap = nil
-        self.isRunning = false
-
+        tapController.stop()
+        isRunning = false
         Self.logger.info("Scroll Inverter event tap removed")
     }
 
     // MARK: - Event Tap Callback
 
     private func handleEvent(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
-            }
-            return Unmanaged.passUnretained(event)
-        }
-
+        _ = proxy
         guard type == .scrollWheel else {
             return Unmanaged.passUnretained(event)
         }
@@ -143,16 +127,31 @@ final class ScrollInverterService: ObservableObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Invert scrollWheelEventDeltaAxis1 and scrollWheelEventFixedPtDeltaAxis1 (using getDoubleValueField / setDoubleValueField)
-        let delta1 = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
-        let fixed1 = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
-        let point1 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        if invertVertical {
+            let delta1 = event.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+            let fixed1 = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            let point1 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
 
-        if delta1 != 0 || fixed1 != 0 || point1 != 0 {
-            event.setDoubleValueField(.scrollWheelEventDeltaAxis1, value: -delta1)
-            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed1)
-            if point1 != 0 {
-                event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: -point1)
+            if delta1 != 0 || fixed1 != 0 || point1 != 0 {
+                event.setDoubleValueField(.scrollWheelEventDeltaAxis1, value: -delta1)
+                event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed1)
+                if point1 != 0 {
+                    event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: -point1)
+                }
+            }
+        }
+
+        if invertHorizontal {
+            let delta2 = event.getDoubleValueField(.scrollWheelEventDeltaAxis2)
+            let fixed2 = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2)
+            let point2 = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+
+            if delta2 != 0 || fixed2 != 0 || point2 != 0 {
+                event.setDoubleValueField(.scrollWheelEventDeltaAxis2, value: -delta2)
+                event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: -fixed2)
+                if point2 != 0 {
+                    event.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: -point2)
+                }
             }
         }
 

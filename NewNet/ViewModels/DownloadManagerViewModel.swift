@@ -214,8 +214,8 @@ final class DownloadManagerViewModel: ObservableObject {
             configuration.clipStart = pendingMediaSelection.gifStart
             configuration.clipEnd = pendingMediaSelection.gifEnd
             selectedOption = YTDLPDownloadOption(
-                id: "gif-\(option.id)-\(Int(pendingMediaSelection.gifStart))-\(Int(pendingMediaSelection.gifEnd))",
-                label: "GIF • \(durationString(pendingMediaSelection.gifDuration))",
+                id: "gif-\(option.id)-\(Int((pendingMediaSelection.gifStart * 10).rounded()))-\(Int((pendingMediaSelection.gifEnd * 10).rounded()))",
+                label: "GIF • \(TimeFormatting.formatTimestamp(pendingMediaSelection.gifDuration))",
                 detail: "Animated clip • \(option.label)",
                 estimatedBytes: option.estimatedBytes,
                 configuration: configuration
@@ -340,30 +340,6 @@ final class DownloadManagerViewModel: ObservableObject {
         }
     }
 
-    private func submitDefaultMediaDownload(_ mediaInfo: YTDLPMediaInfo) {
-        let pendingSelection = makePendingSelection(for: mediaInfo)
-        guard let option = pendingSelection.selectedOption else {
-            validationMessage = "No downloadable formats were found for this link."
-            pendingMediaSelection = nil
-            return
-        }
-
-        let customName = pendingSelection.customFileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch downloadManager.confirmMediaDownload(
-            mediaInfo: mediaInfo,
-            option: option,
-            customFileName: customName.isEmpty ? nil : customName
-        ) {
-        case .accepted:
-            validationMessage = nil
-            urlField = ""
-            pendingMediaSelection = nil
-        case .rejected(let message):
-            validationMessage = message
-            pendingMediaSelection = nil
-        }
-    }
-
     func pause(_ item: DownloadItem) {
         downloadManager.pause(item)
     }
@@ -398,53 +374,39 @@ final class DownloadManagerViewModel: ObservableObject {
     }
 
     func handleDrop(providers: [NSItemProvider]) -> Bool {
-        let supported = providers.contains {
-            $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) ||
-            $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
-        }
-
-        guard supported else { return false }
-
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                 provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { [weak self] item, _ in
-                    guard let self else { return }
-                    if let data = item as? Data,
-                       let string = String(data: data, encoding: .utf8),
-                       let url = URL(string: string.trimmingCharacters(in: .whitespacesAndNewlines))
-                    {
-                        Task { @MainActor in
-                            self.urlField = url.absoluteString
-                            self.submitURL()
-                        }
+                    if let data = item as? Data, let string = String(data: data, encoding: .utf8) {
+                        self?.submitDroppedString(string)
                     } else if let url = item as? URL {
-                        Task { @MainActor in
-                            self.urlField = url.absoluteString
-                            self.submitURL()
-                        }
+                        self?.submitDroppedString(url.absoluteString)
                     }
                 }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+                return true
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
                 provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { [weak self] item, _ in
-                    guard let self else { return }
-                    if let data = item as? Data,
-                       let string = String(data: data, encoding: .utf8)
-                    {
-                        Task { @MainActor in
-                            self.urlField = string.trimmingCharacters(in: .whitespacesAndNewlines)
-                            self.submitURL()
-                        }
+                    if let data = item as? Data, let string = String(data: data, encoding: .utf8) {
+                        self?.submitDroppedString(string)
                     } else if let string = item as? String {
-                        Task { @MainActor in
-                            self.urlField = string.trimmingCharacters(in: .whitespacesAndNewlines)
-                            self.submitURL()
-                        }
+                        self?.submitDroppedString(string)
                     }
                 }
+                return true
             }
         }
 
-        return true
+        return false
+    }
+
+    nonisolated private func submitDroppedString(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            self?.urlField = trimmed
+            self?.submitURL()
+        }
     }
 
     private func makePendingSelection(for mediaInfo: YTDLPMediaInfo) -> PendingMediaSelection {
@@ -481,10 +443,5 @@ final class DownloadManagerViewModel: ObservableObject {
             audioEndText: TimeFormatting.formatTimestamp(trackDuration),
             audioFormat: .m4r
         )
-    }
-
-    private func durationString(_ duration: TimeInterval) -> String {
-        let totalSeconds = Int(duration.rounded())
-        return "\(totalSeconds / 60):\(String(format: "%02d", totalSeconds % 60))"
     }
 }

@@ -44,6 +44,7 @@ final class SpeechTranscriptionService: ObservableObject {
     private var startRecordingTask: Task<Void, Never>?
     private var activeTranscriptionTask: Task<Void, Never>?
     private var errorResetTask: Task<Void, Never>?
+    private var sessionGeneration: UInt64 = 0
     private var isStartingRecording = false
     private var interruptedPlaybackSource: InterruptedPlaybackSource = .none
     private var cancellables: Set<AnyCancellable> = []
@@ -182,7 +183,7 @@ final class SpeechTranscriptionService: ObservableObject {
     func shutdown() {
         errorResetTask?.cancel()
         errorResetTask = nil
-        cancelTranscription()
+        cancelTranscription(resumePlayback: false)
         shortcutMonitor.isEnabled = false
         modelManager.unloadFromMemory()
     }
@@ -234,7 +235,8 @@ final class SpeechTranscriptionService: ObservableObject {
         }
     }
 
-    func cancelTranscription() {
+    func cancelTranscription(resumePlayback: Bool = true) {
+        sessionGeneration &+= 1
         isStartingRecording = false
         startRecordingTask?.cancel()
         startRecordingTask = nil
@@ -246,7 +248,11 @@ final class SpeechTranscriptionService: ObservableObject {
         }
         audioLevelSubject.send(0)
         phase = .idle
-        scheduleResumeInterruptedPlayback()
+        if resumePlayback {
+            scheduleResumeInterruptedPlayback()
+        } else {
+            interruptedPlaybackSource = .none
+        }
 
         if !isEnabled || !settings.speechKeepModelReady {
             modelManager.unloadFromMemory()
@@ -262,27 +268,32 @@ final class SpeechTranscriptionService: ObservableObject {
 
     private func startRecordingSession() {
         guard modelManager.isModelReady else {
-            let message = "Download Whisper Large v3 Turbo in Settings first."
+            let modelName = modelManager.spec.displayName
+            let message = "Download \(modelName) in Settings first."
             setErrorPhase(message)
-            Self.logger.warning("Cannot start transcription: Whisper Large v3 Turbo not downloaded")
+            Self.logger.warning("Cannot start transcription: \(modelName) not downloaded")
             return
         }
 
         errorResetTask?.cancel()
         errorResetTask = nil
         modelManager.clearFailureStateIfNeeded()
+        sessionGeneration &+= 1
+        let expectedGeneration = sessionGeneration
         isStartingRecording = true
 
         startRecordingTask?.cancel()
         startRecordingTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isStartingRecording = false
-                self.startRecordingTask = nil
+                if self.sessionGeneration == expectedGeneration {
+                    self.isStartingRecording = false
+                    self.startRecordingTask = nil
+                }
             }
 
             let micGranted = await self.audioRecorder.requestMicrophonePermission()
-            guard !Task.isCancelled, self.isEnabled else { return }
+            guard !Task.isCancelled, self.sessionGeneration == expectedGeneration, self.isEnabled else { return }
             guard micGranted else {
                 let message = AudioRecorderError.microphonePermissionDenied.localizedDescription
                 self.setErrorPhase(message)
@@ -290,7 +301,7 @@ final class SpeechTranscriptionService: ObservableObject {
             }
 
             let pausedPlayback = await self.playbackController.pauseIfPlaying()
-            guard !Task.isCancelled, self.isEnabled else {
+            guard !Task.isCancelled, self.sessionGeneration == expectedGeneration, self.isEnabled else {
                 if pausedPlayback != .none {
                     await self.playbackController.resumeIfNeeded(pausedPlayback)
                 }
@@ -308,6 +319,7 @@ final class SpeechTranscriptionService: ObservableObject {
                 }
             } catch {
                 await self.resumeInterruptedPlaybackIfNeeded()
+                guard self.sessionGeneration == expectedGeneration else { return }
                 self.setErrorPhase(error.localizedDescription)
                 Self.logger.error("Failed to start audio capture: \(error.localizedDescription)")
             }
@@ -319,12 +331,15 @@ final class SpeechTranscriptionService: ObservableObject {
         playCueSound(named: "Pop")
 
         guard samples.count >= Self.minimumRecordingSampleCount else {
+            sessionGeneration &+= 1
             phase = .idle
             scheduleResumeInterruptedPlayback()
             unloadModelIfNotKeptReady()
             return
         }
 
+        sessionGeneration &+= 1
+        let expectedGeneration = sessionGeneration
         phase = .transcribing
 
         activeTranscriptionTask?.cancel()
@@ -333,6 +348,7 @@ final class SpeechTranscriptionService: ObservableObject {
             do {
                 let text = try await self.modelManager.transcribeEnglish(samples: samples)
                 try Task.checkCancellation()
+                guard self.sessionGeneration == expectedGeneration else { return }
 
                 if text.isEmpty {
                     self.phase = .idle
@@ -347,13 +363,17 @@ final class SpeechTranscriptionService: ObservableObject {
                     }
                 }
             } catch is CancellationError {
+                guard self.sessionGeneration == expectedGeneration else { return }
                 self.phase = .idle
             } catch {
+                guard self.sessionGeneration == expectedGeneration else { return }
                 self.setErrorPhase(error.localizedDescription)
                 Self.logger.error("Transcription failed: \(error.localizedDescription)")
             }
 
+            guard self.sessionGeneration == expectedGeneration else { return }
             await self.resumeInterruptedPlaybackIfNeeded()
+            guard self.sessionGeneration == expectedGeneration else { return }
             self.activeTranscriptionTask = nil
             self.unloadModelIfNotKeptReady()
         }

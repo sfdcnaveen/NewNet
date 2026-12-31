@@ -7,6 +7,15 @@ enum RuntimeEnvironment {
     }
 }
 
+nonisolated struct SpeechModelAssetSpec: Equatable, Sendable {
+    let fileName: String
+    let downloadURL: URL
+    let compressedSizeBytes: Int64
+    let uncompressedSizeBytes: Int64
+    let compressedSHA256: String
+    let uncompressedSHA256: String
+}
+
 nonisolated struct SpeechModelSpec: Equatable, Sendable {
     let id: String
     let displayName: String
@@ -15,15 +24,48 @@ nonisolated struct SpeechModelSpec: Equatable, Sendable {
     let languageCode: String
     let languageDisplayName: String
     let approximateSizeBytes: Int64
+    let modelFileName: String
+    let vadFileName: String
+    let paragrapherFileName: String
+    let assets: [SpeechModelAssetSpec]
 
-    static let whisperLargeV3Turbo = SpeechModelSpec(
-        id: "openai_whisper-large-v3-v20240930_turbo_632MB",
-        displayName: "Whisper Large v3 Turbo",
+    static let tinyASREnglish = SpeechModelSpec(
+        id: "en-es-it-pt",
+        displayName: "TinyASR (English)",
         subtitle: "On-device English speech-to-text",
-        repository: "argmaxinc/whisperkit-coreml",
+        repository: "dkaraush/tinyasr",
         languageCode: "en",
         languageDisplayName: "English only",
-        approximateSizeBytes: 632_000_000
+        approximateSizeBytes: 34_853_550,
+        modelFileName: "en-es-it-pt.tzf",
+        vadFileName: "silero_vad.onnx",
+        paragrapherFileName: "tinypar.tpar",
+        assets: [
+            SpeechModelAssetSpec(
+                fileName: "en-es-it-pt.tzf",
+                downloadURL: URL(string: "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/en-es-it-pt.tzf.gz")!,
+                compressedSizeBytes: 32_201_841,
+                uncompressedSizeBytes: 36_923_569,
+                compressedSHA256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
+                uncompressedSHA256: "93d31b5893148bc52012611ad0075fd84d1b51eee5b32bac8fca39fa1c8afdf3"
+            ),
+            SpeechModelAssetSpec(
+                fileName: "silero_vad.onnx",
+                downloadURL: URL(string: "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/silero_vad.onnx.gz")!,
+                compressedSizeBytes: 1_936_861,
+                uncompressedSizeBytes: 2_204_103,
+                compressedSHA256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+                uncompressedSHA256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+            ),
+            SpeechModelAssetSpec(
+                fileName: "tinypar.tpar",
+                downloadURL: URL(string: "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/tinypar.tpar.gz")!,
+                compressedSizeBytes: 714_848,
+                uncompressedSizeBytes: 809_036,
+                compressedSHA256: "e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c",
+                uncompressedSHA256: "0a1d94dd4580a67ba3a38946ff66681e2640bf02e411604410a12b6103896ac9"
+            )
+        ]
     )
 
     var formattedApproximateSize: String {
@@ -159,5 +201,44 @@ enum TranscriptOutputCleaner {
             .filter { !$0.isEmpty }
 
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+nonisolated struct TinyASRWord: Decodable, Equatable, Sendable {
+    let text: String
+    let start: Double
+    let end: Double
+    let join: Bool?
+}
+
+enum TinyASRTranscriptFormatter {
+    nonisolated static func append(words: [TinyASRWord], to output: inout String) {
+        for word in words {
+            if word.text == "\n" || word.text == "\n\n" {
+                while output.hasSuffix(" ") {
+                    output.removeLast()
+                }
+                if !output.isEmpty {
+                    output.append(word.text)
+                }
+                continue
+            }
+
+            if !output.isEmpty,
+               !output.hasSuffix(" "),
+               !output.hasSuffix("\n"),
+               word.join != true {
+                output.append(" ")
+            }
+            output.append(word.text)
+        }
+    }
+
+    nonisolated static func format(chunks: [[TinyASRWord]]) -> String {
+        var output = ""
+        for chunk in chunks {
+            append(words: chunk, to: &output)
+        }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

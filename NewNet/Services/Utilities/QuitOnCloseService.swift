@@ -397,12 +397,14 @@ final class QuitOnCloseService: ObservableObject {
     private func removeMouseEventTap() {
         if let tap = mouseEventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            mouseEventTap = nil
         }
         if let source = mouseRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
             mouseRunLoopSource = nil
         }
-        mouseEventTap = nil
     }
 
     private func installKeyEventTap() {
@@ -414,7 +416,7 @@ final class QuitOnCloseService: ObservableObject {
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
-            options: .defaultTap,
+            options: .listenOnly,
             eventsOfInterest: CGEventMask(eventMask),
             callback: { _, type, event, refcon -> Unmanaged<CGEvent>? in
                 guard let refcon else { return Unmanaged.passUnretained(event) }
@@ -458,12 +460,14 @@ final class QuitOnCloseService: ObservableObject {
     private func removeKeyEventTap() {
         if let tap = keyEventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            keyEventTap = nil
         }
         if let source = keyRunLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
             keyRunLoopSource = nil
         }
-        keyEventTap = nil
     }
 
     private func reEnableMouseTap() {
@@ -855,7 +859,13 @@ final class QuitOnCloseService: ObservableObject {
 
     private func detach(pid: pid_t) {
         if let observer = observers.removeValue(forKey: pid) {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+            let appElement = AXUIElementCreateApplication(pid)
+            for notification in Self.appNotifications {
+                AXObserverRemoveNotification(observer, appElement, notification as CFString)
+            }
+            let source = AXObserverGetRunLoopSource(observer)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            CFRunLoopSourceInvalidate(source)
         }
         trackedWindows.removeValue(forKey: pid)
         pendingChecks.removeValue(forKey: pid)?.cancel()

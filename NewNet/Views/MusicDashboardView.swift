@@ -56,7 +56,7 @@ struct MusicDashboardView: View {
 
                     // Horizontal hero layout inspired by macOS Now Playing
                     HStack(alignment: .center, spacing: 14) {
-                        albumArtworkView(
+                        NowPlayingArtworkView(
                             image: scrobbleCoordinator.currentTrackArtworkImage,
                             primaryGlow: glowPrimary,
                             secondaryGlow: glowSecondary
@@ -86,7 +86,11 @@ struct MusicDashboardView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
-                    playbackProgressView(track: track, accentColor: glowPrimary)
+                    PlaybackProgressView(
+                        scrobbleCoordinator: scrobbleCoordinator,
+                        track: track,
+                        accentColor: glowPrimary
+                    )
                 }
                 .padding(14)
                 .liquidGlassCard(cornerRadius: 18)
@@ -125,75 +129,6 @@ struct MusicDashboardView: View {
             return Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
         }
         return resolvedPrimaryGlowColor.opacity(0.6)
-    }
-
-    private func albumArtworkView(image: NSImage?, primaryGlow: Color, secondaryGlow: Color) -> some View {
-        let size: CGFloat = 88
-        let cornerRadius: CGFloat = 12
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-
-        return ZStack {
-            if !reduceTransparency && contrast != .increased {
-                if let image {
-                    Image(nsImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: size, height: size)
-                        .blur(radius: 10)
-                        .opacity(colorScheme == .dark ? 0.38 : 0.24)
-                        .scaleEffect(1.03)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                } else {
-                    shape
-                        .fill(
-                            LinearGradient(
-                                colors: [primaryGlow.opacity(0.24), secondaryGlow.opacity(0.12)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: size, height: size)
-                        .blur(radius: 8)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: size, height: size)
-                    .clipShape(shape)
-                    .overlay {
-                        shape.strokeBorder(
-                            Color.white.opacity(colorScheme == .dark ? 0.18 : 0.45),
-                            lineWidth: 0.75
-                        )
-                    }
-                    .shadow(color: primaryGlow.opacity(colorScheme == .dark ? 0.28 : 0.18), radius: 8, x: 0, y: 2)
-                    .transition(.opacity)
-                    .accessibilityLabel("Album artwork")
-            } else {
-                shape
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
-                    .frame(width: size, height: size)
-                    .overlay {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 26, weight: .medium))
-                            .foregroundStyle(.secondary.opacity(0.65))
-                    }
-                    .overlay {
-                        shape.strokeBorder(
-                            Color.white.opacity(colorScheme == .dark ? 0.14 : 0.35),
-                            lineWidth: 0.75
-                        )
-                    }
-                    .accessibilityHidden(true)
-            }
-        }
-        .frame(width: size, height: size)
     }
 
     private var providerSymbolsCluster: some View {
@@ -335,46 +270,6 @@ struct MusicDashboardView: View {
         }
     }
 
-    private func playbackProgressView(track: TrackMetadata, accentColor: Color) -> some View {
-        let pos = scrobbleCoordinator.playbackState.position
-        let dur = track.duration
-        let progress = dur > 0 ? min(max(pos / dur, 0), 1.0) : 0
-
-        return VStack(spacing: 4) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.secondary.opacity(0.22))
-                        .frame(height: 3.5)
-                    Capsule()
-                        .fill(accentColor)
-                        .frame(width: geo.size.width * CGFloat(progress), height: 3.5)
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 9, height: 9)
-                        .shadow(color: Color.black.opacity(0.18), radius: 2)
-                        .offset(x: max(0, min(geo.size.width * CGFloat(progress) - 4.5, geo.size.width - 9)))
-                }
-            }
-            .frame(height: 9)
-
-            HStack {
-                Text(formatDuration(pos))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                Spacer()
-                Text(formatDuration(dur))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Playback progress")
-        .accessibilityValue("\(formatDuration(pos)) of \(formatDuration(dur))")
-    }
-
     private var recentScrobblesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Recent Scrobbles")
@@ -409,7 +304,7 @@ struct MusicDashboardView: View {
 
                             Spacer()
 
-                            Text(timeAgo(item.timestamp))
+                            Text(TimeFormatting.relativeTimeString(from: item.timestamp))
                                 .font(.system(size: 9))
                                 .foregroundStyle(.tertiary)
                                 .monospacedDigit()
@@ -422,19 +317,130 @@ struct MusicDashboardView: View {
             }
         }
     }
+}
 
-    private func formatDuration(_ seconds: TimeInterval) -> String {
-        let s = Int(max(0, seconds))
-        let minutes = s / 60
-        let remainingSeconds = s % 60
-        return String(format: "%d:%02d", minutes, remainingSeconds)
+private struct NowPlayingArtworkView: View {
+    let image: NSImage?
+    let primaryGlow: Color
+    let secondaryGlow: Color
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let size: CGFloat = 88
+        let cornerRadius: CGFloat = 12
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        ZStack {
+            if !reduceTransparency && contrast != .increased {
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: size, height: size)
+                        .blur(radius: 10)
+                        .opacity(colorScheme == .dark ? 0.38 : 0.24)
+                        .scaleEffect(1.03)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                } else {
+                    shape
+                        .fill(
+                            LinearGradient(
+                                colors: [primaryGlow.opacity(0.24), secondaryGlow.opacity(0.12)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: size, height: size)
+                        .blur(radius: 8)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            Color.white.opacity(colorScheme == .dark ? 0.18 : 0.45),
+                            lineWidth: 0.75
+                        )
+                    }
+                    .shadow(color: primaryGlow.opacity(colorScheme == .dark ? 0.28 : 0.18), radius: 8, x: 0, y: 2)
+                    .transition(.opacity)
+                    .accessibilityLabel("Album artwork")
+            } else {
+                shape
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                    .frame(width: size, height: size)
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundStyle(.secondary.opacity(0.65))
+                    }
+                    .overlay {
+                        shape.strokeBorder(
+                            Color.white.opacity(colorScheme == .dark ? 0.14 : 0.35),
+                            lineWidth: 0.75
+                        )
+                    }
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(width: size, height: size)
     }
+}
 
-    private func timeAgo(_ date: Date) -> String {
-        let diff = Int(Date().timeIntervalSince(date))
-        if diff < 60 { return "\(diff)s ago" }
-        if diff < 3600 { return "\(diff / 60)m ago" }
-        return "\(diff / 3600)h ago"
+private struct PlaybackProgressView: View {
+    @ObservedObject var scrobbleCoordinator: ScrobbleCoordinator
+    let track: TrackMetadata
+    let accentColor: Color
+
+    var body: some View {
+        let pos = scrobbleCoordinator.playbackState.position
+        let dur = track.duration
+        let progress = dur > 0 ? min(max(pos / dur, 0), 1.0) : 0
+
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.22))
+                        .frame(height: 3.5)
+                    Capsule()
+                        .fill(accentColor)
+                        .frame(width: geo.size.width * CGFloat(progress), height: 3.5)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 9, height: 9)
+                        .shadow(color: Color.black.opacity(0.18), radius: 2)
+                        .offset(x: max(0, min(geo.size.width * CGFloat(progress) - 4.5, geo.size.width - 9)))
+                }
+            }
+            .frame(height: 9)
+
+            HStack {
+                Text(TimeFormatting.formatTimestamp(pos))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+                Text(TimeFormatting.formatTimestamp(dur))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Playback progress")
+        .accessibilityValue("\(TimeFormatting.formatTimestamp(pos)) of \(TimeFormatting.formatTimestamp(dur))")
     }
 }
 

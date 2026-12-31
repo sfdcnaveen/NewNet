@@ -51,7 +51,7 @@ struct SettingsView: View {
 
                     Spacer()
 
-                    Slider(value: menuBarPanelScaleBinding, in: 0.85...1.25, step: 0.05) {
+                    Slider(value: $settings.menuBarPanelScale, in: 0.85...1.25, step: 0.05) {
                         Text("Panel size")
                     } minimumValueLabel: {
                         AnyView(
@@ -74,12 +74,12 @@ struct SettingsView: View {
                     .accessibilityValue("\(Int((settings.menuBarPanelScale * 100).rounded())) percent")
                 }
 
-                Toggle("Resume downloads after app restart", isOn: autoResumeBinding)
+                Toggle("Resume downloads after app restart", isOn: $settings.autoResumeDownloads)
             }
 
             // MARK: - Clipboard
             Section("Clipboard") {
-                Toggle("Auto-copy screenshots", isOn: autoCopyScreenshotsBinding)
+                Toggle("Auto-copy screenshots", isOn: $settings.autoCopyScreenshotsToClipboard)
                     .help("Automatically copy new macOS screenshots to clipboard and history.")
             }
 
@@ -166,7 +166,7 @@ struct SettingsView: View {
                             draggedTab = tab
                             return NSItemProvider(object: tab.rawValue as NSString)
                         }
-                        .onDrop(of: [.text], delegate: TabDropDelegate(destinationTab: tab, settings: settings, draggedTab: $draggedTab))
+                        .onDrop(of: [.text], delegate: TabDropDelegate(destinationTab: tab, settings: settings, reduceMotion: reduceMotion, draggedTab: $draggedTab))
                     }
 
                     HStack {
@@ -250,6 +250,7 @@ struct SettingsView: View {
                     DisclosureGroup("Custom Binary Path (Advanced)", isExpanded: $showCustomYTDLPPath) {
                         VStack(alignment: .leading, spacing: 4) {
                             TextField("/opt/homebrew/bin/yt-dlp", text: ytDLPPathBinding)
+                                .labelsHidden()
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11))
 
@@ -318,9 +319,7 @@ struct SettingsView: View {
                                 }
 
                                 Button {
-                                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                                        NSWorkspace.shared.open(url)
-                                    }
+                                    SystemSettingsLinks.openFullDiskAccess()
                                 } label: {
                                     HStack(spacing: 4) {
                                         Image(systemName: "arrow.up.forward.app")
@@ -338,6 +337,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 TextField("Path to cookies.txt", text: $settings.customCookiesPath)
+                                    .labelsHidden()
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 11))
 
@@ -380,7 +380,7 @@ struct SettingsView: View {
                             Text("Last.fm")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            Toggle("", isOn: lastFMEnabledBinding)
+                            Toggle("", isOn: $settings.isLastFMEnabled)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
@@ -451,8 +451,10 @@ struct SettingsView: View {
 
                                 HStack(spacing: 6) {
                                     TextField("API Key", text: $inputLastFMAPIKey)
+                                        .labelsHidden()
                                         .textFieldStyle(.roundedBorder)
                                     SecureField("Shared Secret", text: $inputLastFMAPISecret)
+                                        .labelsHidden()
                                         .textFieldStyle(.roundedBorder)
                                 }
 
@@ -471,9 +473,11 @@ struct SettingsView: View {
 
                                     Spacer()
 
-                                    Link("Get API Key ↗", destination: URL(string: "https://www.last.fm/api/account/create")!)
-                                        .font(.system(size: 10))
-                                        .buttonStyle(.link)
+                                    if let url = Self.lastFMAPIKeyURL {
+                                        Link("Get API Key ↗", destination: url)
+                                            .font(.system(size: 10))
+                                            .buttonStyle(.link)
+                                    }
                                 }
 
                                 if let error = lastFMErrorMessage {
@@ -486,17 +490,20 @@ struct SettingsView: View {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack {
                                             TextField("Username", text: $inputLastFMUsername)
+                                                .labelsHidden()
                                                 .textFieldStyle(.roundedBorder)
                                                 .frame(width: 110)
                                             SecureField("Session Key", text: $inputLastFMSessionKey)
+                                                .labelsHidden()
                                                 .textFieldStyle(.roundedBorder)
-                                            Button("Connect") {
+                                            Button(isConnectingLastFM ? "Connecting…" : "Connect") {
                                                 connectLastFMManual()
                                             }
                                             .buttonStyle(LiquidGlassButtonStyle(tint: .accentColor, isProminent: true, cornerRadius: DesignTokens.Radius.chip))
                                             .controlSize(.small)
                                             .disabled(
-                                                inputLastFMUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                isConnectingLastFM
+                                                    || inputLastFMUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                                     || inputLastFMSessionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                                     || inputLastFMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                                     || inputLastFMAPISecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -527,7 +534,7 @@ struct SettingsView: View {
                             Text("ListenBrainz")
                                 .font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            Toggle("", isOn: listenBrainzEnabledBinding)
+                            Toggle("", isOn: $settings.isListenBrainzEnabled)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
@@ -556,6 +563,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     SecureField("User Token", text: $inputListenBrainzToken)
+                                        .labelsHidden()
                                         .textFieldStyle(.roundedBorder)
                                     Button(isValidatingListenBrainz ? "Connecting…" : "Connect") {
                                         connectListenBrainz()
@@ -587,7 +595,7 @@ struct SettingsView: View {
                             Text("Discord Rich Presence")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            Toggle("", isOn: discordEnabledBinding)
+                            Toggle("", isOn: $settings.isDiscordRichPresenceEnabled)
                                 .labelsHidden()
                                 .toggleStyle(.switch)
                                 .controlSize(.small)
@@ -752,20 +760,6 @@ struct SettingsView: View {
         }
     }
 
-    private var autoResumeBinding: Binding<Bool> {
-        Binding(
-            get: { settings.autoResumeDownloads },
-            set: { settings.autoResumeDownloads = $0 }
-        )
-    }
-
-    private var autoCopyScreenshotsBinding: Binding<Bool> {
-        Binding(
-            get: { settings.autoCopyScreenshotsToClipboard },
-            set: { settings.autoCopyScreenshotsToClipboard = $0 }
-        )
-    }
-
     private var launchAtLoginBinding: Binding<Bool> {
         Binding(
             get: { settings.launchAtLogin },
@@ -782,34 +776,7 @@ struct SettingsView: View {
         )
     }
 
-    private var menuBarPanelScaleBinding: Binding<Double> {
-        Binding(
-            get: { settings.menuBarPanelScale },
-            set: { settings.menuBarPanelScale = $0 }
-        )
-    }
-
-    private var lastFMEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { settings.isLastFMEnabled },
-            set: { settings.isLastFMEnabled = $0 }
-        )
-    }
-
-    private var listenBrainzEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { settings.isListenBrainzEnabled },
-            set: { settings.isListenBrainzEnabled = $0 }
-        )
-    }
-
-    private var discordEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { settings.isDiscordRichPresenceEnabled },
-            set: { settings.isDiscordRichPresenceEnabled = $0 }
-        )
-    }
-
+    private static let lastFMAPIKeyURL = URL(string: "https://www.last.fm/api/account/create")
     private static let discordDeveloperPortalURL = URL(string: "https://discord.com/developers/applications")
 
     private var hasValidSavedDiscordAppID: Bool {
@@ -906,7 +873,8 @@ struct SettingsView: View {
         let apiKey = inputLastFMAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiSecret = inputLastFMAPISecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !username.isEmpty, !sessionKey.isEmpty, !apiKey.isEmpty, !apiSecret.isEmpty else { return }
-        inputLastFMSessionKey = ""
+        lastFMErrorMessage = nil
+        isConnectingLastFM = true
         Task { @MainActor in
             await scrobbleCoordinator.connectLastFMWithSession(
                 username: username,
@@ -914,6 +882,15 @@ struct SettingsView: View {
                 apiKey: apiKey,
                 apiSecret: apiSecret
             )
+            if case .error(let message) = scrobbleCoordinator.lastFMStatus {
+                lastFMErrorMessage = message
+            } else {
+                inputLastFMSessionKey = ""
+                inputLastFMUsername = ""
+                inputLastFMAPIKey = ""
+                inputLastFMAPISecret = ""
+            }
+            isConnectingLastFM = false
         }
     }
 
@@ -951,6 +928,7 @@ struct SettingsView: View {
 struct TabDropDelegate: DropDelegate {
     let destinationTab: NewNetTab
     let settings: AppSettings
+    let reduceMotion: Bool
     @Binding var draggedTab: NewNetTab?
 
     func dropEntered(info: DropInfo) {
@@ -959,7 +937,7 @@ struct TabDropDelegate: DropDelegate {
               let from = settings.tabOrder.firstIndex(of: dragged),
               let to = settings.tabOrder.firstIndex(of: destinationTab) else { return }
 
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
             settings.tabOrder.swapAt(from, to)
         }
     }

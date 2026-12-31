@@ -46,8 +46,10 @@ final class KeepAwakeService: ObservableObject {
     private var endDate: Date?
 
     init() {
-        // Clear any orphaned sleepDisabled setting from unexpected app exit or reboot
-        setPmsetDisableSleep(false)
+        // Only clear an orphaned sleepDisabled flag if a previous run enabled it.
+        if UserDefaults.standard.bool(forKey: "settings.sleepDisabledFlag") {
+            setPmsetDisableSleep(false)
+        }
 
         updateBatteryStatus()
         startBatteryMonitoring()
@@ -60,13 +62,19 @@ final class KeepAwakeService: ObservableObject {
         )
     }
 
-    deinit {
-        MainActor.assumeIsolated {
-            releaseAssertions()
-            setPmsetDisableSleep(false, synchronous: true)
-            countdownTimer?.invalidate()
-            batteryTimer?.invalidate()
+    isolated deinit {
+        if hasLidAssertion {
+            IOPMAssertionRelease(lidAssertionID)
         }
+        if hasDisplayAssertion {
+            IOPMAssertionRelease(displayAssertionID)
+        }
+        if hasSystemAssertion {
+            IOPMAssertionRelease(systemAssertionID)
+        }
+        countdownTimer?.invalidate()
+        batteryTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - Public API
@@ -255,18 +263,11 @@ final class KeepAwakeService: ObservableObject {
 
         let execute: @Sendable () -> Void = {
             func runCmd(_ executable: String, _ args: [String]) -> Int32 {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: executable)
-                proc.arguments = args
-                proc.standardError = Pipe()
-                proc.standardOutput = Pipe()
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    return proc.terminationStatus
-                } catch {
-                    return -1
-                }
+                ProcessRunner.runSync(
+                    executableURL: URL(fileURLWithPath: executable),
+                    arguments: args,
+                    captureOutput: false
+                )?.terminationStatus ?? -1
             }
 
             // 1. Try sudo -n with -a flag

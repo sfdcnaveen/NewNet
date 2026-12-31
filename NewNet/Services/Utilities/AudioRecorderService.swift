@@ -110,10 +110,20 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
 
     private let audioLevelSubject = CurrentValueSubject<Float, Never>(0)
     private var audioEngine: AVAudioEngine?
+    private var configChangeObserver: NSObjectProtocol?
     private let captureBuffer = AudioCaptureBuffer()
 
     init() {
         refreshAuthorizationStatus()
+    }
+
+    isolated deinit {
+        if let configChangeObserver {
+            NotificationCenter.default.removeObserver(configChangeObserver)
+        }
+        if isRecording {
+            _ = teardownAudioEngine(drainSamples: false)
+        }
     }
 
     @discardableResult
@@ -185,7 +195,7 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
 
         let bufferStorage = captureBuffer
         let levelCallback: @Sendable (Float) -> Void = { [weak self] normalizedLevel in
-            Task { @MainActor [weak self] in
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.isRecording else { return }
                 self.audioLevelSubject.send(normalizedLevel)
             }
@@ -204,6 +214,17 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
 
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat, block: tapBlock)
 
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                Self.logger.warning("Audio engine configuration changed during capture")
+            }
+        }
+
         do {
             engine.prepare()
             try engine.start()
@@ -211,6 +232,10 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
             self.isRecording = true
             Self.logger.info("Audio recording started (\(inputFormat.sampleRate) Hz -> 16000 Hz)")
         } catch {
+            if let configChangeObserver {
+                NotificationCenter.default.removeObserver(configChangeObserver)
+                self.configChangeObserver = nil
+            }
             inputNode.removeTap(onBus: 0)
             captureBuffer.clear()
             throw AudioRecorderError.audioEngineSetupFailed(error.localizedDescription)
@@ -231,6 +256,10 @@ final class AudioRecorderService: ObservableObject, AudioRecordingControlling {
     }
 
     private func teardownAudioEngine(drainSamples: Bool) -> [Float] {
+        if let configChangeObserver {
+            NotificationCenter.default.removeObserver(configChangeObserver)
+            self.configChangeObserver = nil
+        }
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
